@@ -242,7 +242,7 @@ The write tools below require the `Jamf.Write` role under Entra auth. `jamf_crea
 | `jamf_list_sites` | All JAMF sites | — |
 | `jamf_list_scripts` | Scripts (with optional filter/pagination) | `name?`, `page?`, `pageSize?` |
 | `jamf_list_packages` | Packages (with optional filter/pagination) | `name?`, `page?`, `pageSize?` |
-| `jamf_list_inventory_preload` | Inventory preload records | `page?`, `pageSize?` |
+| `jamf_list_inventory_preload` | Inventory preload records (v2 API), optionally one serial | `serialNumber?`, `page?`, `pageSize?` |
 | `jamf_upsert_inventory_preload_record` | Create/update a preload record by serial (pre-enrollment asset tag/building/room/user) | `serialNumber`, `assetTag?`, `building?`, `room?`, `username?`, `fullName?`, `emailAddress?`, `deviceType?` |
 | `jamf_list_prestage_configs` | Computer prestage enrollment configs | — |
 | `jamf_assign_computers_to_prestage` | Scope serials into a prestage's enrollment | `prestage`, `serialNumbers` |
@@ -254,7 +254,8 @@ The write tools below require the `Jamf.Write` role under Entra auth. `jamf_crea
 | `jamf_list_departments` | Departments | — |
 | `jamf_get_filevault_status` | FileVault encryption status | `computerNameOrSerial` |
 | `jamf_list_filevault_status` | Bulk FileVault escrow/status across the fleet, one page per call | `page?`, `pageSize?` |
-| `jamf_update_computer` | Update computer inventory fields | `computerNameOrSerial`, `username?`, `realName?`, `emailAddress?`, `department?`, `building?`, `room?`, `assetTag?` |
+| `jamf_update_computer` | Update computer inventory fields | `computerNameOrSerial`, `username?`, `realName?`, `emailAddress?`, `department?`, `building?`, `room?`, `assetTag?`, `name?`, `site?` |
+| `jamf_erase_computer` | Send the MDM Erase Device (remote wipe) command. Destructive | `serialNumber`, `confirm: true`, `pin?` |
 | `jamf_flush_mdm_commands` | Flush pending/failed MDM commands | `computerNameOrSerial`, `status?` |
 | `jamf_create_script` | Create/update a script (upsert by name) | `name`, `scriptContents`, `categoryName?`, `info?`, `notes?`, `priority?`, `osRequirements?`, `parameter4?`...`parameter11?` |
 | `jamf_upload_package` | Upload a .pkg/.dmg and create/update its package object (upsert by name). Large files: stage via `PUT /uploads` first | `localFilePath` (server-side path: the staged `path`, or inside `JAMF_PACKAGE_UPLOAD_DIR`), `packageName`, `categoryName?`, `priority?`, plus install-behavior flags |

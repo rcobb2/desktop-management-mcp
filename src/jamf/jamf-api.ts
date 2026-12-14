@@ -1653,48 +1653,41 @@ export class JamfClient {
         return { action: 'updated' as const, id: String(existing.id), name: params.name, isSmart };
     }
 
-    public async getInventoryPreload(page?: number, pageSize?: number) {
+    // /api/v1/inventory-preload was retired by Jamf (404 on this tenant, found 2026-12-14);
+    // v2 moved records under /records and adds RSQL filtering.
+    public async getInventoryPreload(page?: number, pageSize?: number, filter?: string) {
         await this.ensureAuthenticated();
-        this.logger.info('Fetching inventory preload records', { page, pageSize });
+        this.logger.info('Fetching inventory preload records', { page, pageSize, filter });
         try {
             const params: any = {};
             if (page !== undefined) params.page = page;
             if (pageSize !== undefined) params['page-size'] = pageSize;
+            if (filter) params.filter = filter;
 
             const apiStart = Date.now();
-            const response = await this.restGet('/api/v1/inventory-preload', { params });
+            const response = await this.restGet('/api/v2/inventory-preload/records', { params });
             const apiDuration = Date.now() - apiStart;
-            logApiCall(this.logger, 'GET', '/api/v1/inventory-preload', response.status, apiDuration);
+            logApiCall(this.logger, 'GET', '/api/v2/inventory-preload/records', response.status, apiDuration);
             this.logger.info('Inventory preload records retrieved successfully');
             return response.data;
         } catch (error) {
             if (axios.isAxiosError(error) && error.response?.status === 403) {
                 this.logger.error('Permission denied fetching inventory preload records');
-                logApiCall(this.logger, 'GET', '/api/v1/inventory-preload', undefined, undefined, error as Error);
+                logApiCall(this.logger, 'GET', '/api/v2/inventory-preload/records', undefined, undefined, error as Error);
                 throw new Error(`Permission denied (403). The API client may be missing 'Read Inventory Preload Records' permissions in JAMF Pro.`);
             }
             this.logger.error("Error fetching inventory preload records", { error: (error as Error).message, stack: (error as Error).stack });
-            logApiCall(this.logger, 'GET', '/api/v1/inventory-preload', undefined, undefined, error as Error);
+            logApiCall(this.logger, 'GET', '/api/v2/inventory-preload/records', undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // Inventory Preload has no serial-number filter query param (confirmed against
-    // the live API — passing filter= is silently ignored), so finding an existing
-    // record means paging through the full set client-side.
+    // v2 supports an RSQL `filter` on serialNumber (confirmed live 2026-12-14). The old v1
+    // endpoint had no working filter and paged through every record, then was retired (404).
     private async findInventoryPreloadRecordBySerial(serialNumber: string): Promise<any | null> {
-        const target = serialNumber.trim().toUpperCase();
-        const pageSize = 200;
-        let page = 0;
-        while (true) {
-            const data = await this.getInventoryPreload(page, pageSize);
-            const results: any[] = data.results ?? [];
-            const match = results.find((r) => r.serialNumber?.toUpperCase() === target);
-            if (match) return match;
-            const totalCount = data.totalCount ?? 0;
-            if ((page + 1) * pageSize >= totalCount || results.length === 0) return null;
-            page++;
-        }
+        const filter = `serialNumber=="${escapeRsqlValue(serialNumber.trim().toUpperCase())}"`;
+        const data = await this.getInventoryPreload(0, 1, filter);
+        return data.results?.[0] ?? null;
     }
 
     public async createInventoryPreloadRecord(record: {
@@ -1710,19 +1703,13 @@ export class JamfClient {
         await this.ensureAuthenticated();
         this.logger.info('Creating inventory preload record', { serialNumber: record.serialNumber });
         try {
-            const body = {
-                serialNumber: record.serialNumber,
-                assetTag: record.assetTag ?? '',
-                building: record.building ?? '',
-                room: record.room ?? '',
-                username: record.username ?? '',
-                fullName: record.fullName ?? '',
-                emailAddress: record.emailAddress ?? '',
-                deviceType: record.deviceType ?? 'Computer',
-            };
+            // Omitted fields are left out rather than sent as '' so Jamf stores them as null,
+            // matching records created in the console.
+            const body: Record<string, string> = { deviceType: 'Computer' };
+            for (const [k, v] of Object.entries(record)) if (v !== undefined) body[k] = v;
             const apiStart = Date.now();
-            const response = await this.client.post('/api/v1/inventory-preload', body);
-            logApiCall(this.logger, 'POST', '/api/v1/inventory-preload', response.status, Date.now() - apiStart);
+            const response = await this.client.post('/api/v2/inventory-preload/records', body);
+            logApiCall(this.logger, 'POST', '/api/v2/inventory-preload/records', response.status, Date.now() - apiStart);
             this.logger.info('Inventory preload record created', { serialNumber: record.serialNumber });
             return response.data;
         } catch (error) {
@@ -1730,7 +1717,7 @@ export class JamfClient {
                 throw new Error(`Permission denied (403). The API client may be missing 'Create Inventory Preload Records' permissions in JAMF Pro.`);
             }
             this.logger.error('Error creating inventory preload record', { serialNumber: record.serialNumber, error: (error as Error).message });
-            logApiCall(this.logger, 'POST', '/api/v1/inventory-preload', undefined, undefined, error as Error);
+            logApiCall(this.logger, 'POST', '/api/v2/inventory-preload/records', undefined, undefined, error as Error);
             throw error;
         }
     }
@@ -1746,10 +1733,11 @@ export class JamfClient {
         await this.ensureAuthenticated();
         this.logger.info('Updating inventory preload record', { id });
         try {
-            const body = { ...existing, ...updates };
+            const { id: _id, ...current } = existing;
+            const body = { ...current, ...updates };
             const apiStart = Date.now();
-            const response = await this.client.put(`/api/v1/inventory-preload/${id}`, body);
-            logApiCall(this.logger, 'PUT', `/api/v1/inventory-preload/${id}`, response.status, Date.now() - apiStart);
+            const response = await this.client.put(`/api/v2/inventory-preload/records/${id}`, body);
+            logApiCall(this.logger, 'PUT', `/api/v2/inventory-preload/records/${id}`, response.status, Date.now() - apiStart);
             this.logger.info('Inventory preload record updated', { id });
             return response.data;
         } catch (error) {
@@ -1757,14 +1745,15 @@ export class JamfClient {
                 throw new Error(`Permission denied (403). The API client may be missing 'Update Inventory Preload Records' permissions in JAMF Pro.`);
             }
             this.logger.error('Error updating inventory preload record', { id, error: (error as Error).message });
-            logApiCall(this.logger, 'PUT', `/api/v1/inventory-preload/${id}`, undefined, undefined, error as Error);
+            logApiCall(this.logger, 'PUT', `/api/v2/inventory-preload/records/${id}`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
     // Upsert by serial: creates a new record if none exists for this serial,
     // otherwise merges the given fields into the existing record and PUTs the
-    // whole thing back (Jamf's PUT here replaces the record, not a partial patch).
+    // whole thing back (Jamf's PUT here replaces the record, not a partial patch; the body
+    // must not include `id`).
     public async upsertInventoryPreloadRecord(record: {
         serialNumber: string;
         assetTag?: string;
@@ -2146,64 +2135,118 @@ export class JamfClient {
         this.logger.info('Updating computer record', { nameOrSerial, updates });
         const computerId = await this.resolveComputerId(nameOrSerial);
 
-        // username/realName/email/department/building/room/assetTag go through the Classic
-        // API PUT as before — confirmed live to be a partial merge (see updatePolicyScope's
-        // doc comment for the same finding on a sibling object type).
-        const location: any = {};
-        if (updates.username !== undefined) location.username = updates.username;
-        if (updates.realName !== undefined) location.real_name = updates.realName;
-        if (updates.emailAddress !== undefined) location.email_address = updates.emailAddress;
-        if (updates.department !== undefined) location.department = updates.department;
-        if (updates.building !== undefined) location.building = updates.building;
-        if (updates.room !== undefined) location.room = updates.room;
+        // Every field goes through one PATCH /api/v4/computers-inventory-detail/{id}. The
+        // user/location/asset-tag fields used to go through a Classic API PUT on
+        // /JSSResource/computers, which 415'd on every call (MCP_TOOL_GAPS.md #16, reproduced
+        // 3x). Confirmed live 2026-12-14 that this PATCH accepts general.assetTag and
+        // userAndLocation.username/realname/email/departmentId/buildingId/room. It takes
+        // department/building/site as IDs, so names are resolved first. 204, no body.
+        const general: any = {};
+        if (updates.name !== undefined) general.name = updates.name;
+        if (updates.assetTag !== undefined) general.assetTag = updates.assetTag;
+        if (updates.site !== undefined) {
+            general.siteId = /^\d+$/.test(updates.site) ? updates.site : await this.resolveSiteIdByName(updates.site);
+        }
 
-        const body: any = { computer: {} };
-        if (Object.keys(location).length > 0) body.computer.location = location;
-        if (updates.assetTag !== undefined) body.computer.general = { asset_tag: updates.assetTag };
+        const userAndLocation: any = {};
+        if (updates.username !== undefined) userAndLocation.username = updates.username;
+        if (updates.realName !== undefined) userAndLocation.realname = updates.realName;
+        if (updates.emailAddress !== undefined) userAndLocation.email = updates.emailAddress;
+        if (updates.room !== undefined) userAndLocation.room = updates.room;
+        if (updates.department !== undefined) {
+            userAndLocation.departmentId = /^\d+$/.test(updates.department)
+                ? updates.department
+                : await this.resolveNamedId(await this.getDepartments(), 'Department', updates.department);
+        }
+        if (updates.building !== undefined) {
+            userAndLocation.buildingId = /^\d+$/.test(updates.building)
+                ? updates.building
+                : await this.resolveNamedId(await this.getBuildings(), 'Building', updates.building);
+        }
 
-        if (Object.keys(body.computer).length > 0) {
+        const body: any = {};
+        if (Object.keys(general).length > 0) body.general = general;
+        if (Object.keys(userAndLocation).length > 0) body.userAndLocation = userAndLocation;
+
+        if (Object.keys(body).length > 0) {
+            const path = `/api/v4/computers-inventory-detail/${computerId}`;
             try {
                 const apiStart = Date.now();
-                const response = await this.client.put(`/JSSResource/computers/id/${computerId}`, body);
-                logApiCall(this.logger, 'PUT', `/JSSResource/computers/id/${computerId}`, response.status, Date.now() - apiStart);
+                const response = await this.client.patch(path, body);
+                logApiCall(this.logger, 'PATCH', path, response.status, Date.now() - apiStart);
             } catch (error) {
                 if (axios.isAxiosError(error) && error.response?.status === 403) {
                     throw new Error(`Permission denied (403). The API client may be missing 'Update Computers' permissions in JAMF Pro.`);
                 }
                 this.logger.error('Error updating computer record', { nameOrSerial, error: (error as Error).message });
-                logApiCall(this.logger, 'PUT', `/JSSResource/computers/id/${computerId}`, undefined, undefined, error as Error);
-                throw error;
-            }
-        }
-
-        // `name`/`site` go through the modern v4 PATCH instead — closes gap #25 from
-        // MCP_TOOL_GAPS.md. Neither field exists on the Classic API body above (site in
-        // particular isn't part of `location` at all); confirmed live 2026-08-12 that
-        // PATCH /api/v4/computers-inventory-detail/{id} with `general.name`/`general.siteId`
-        // is the real, documented (per jamf-docs' ComputerGeneralUpdate schema) way to change
-        // either. Returns 204 with no body on success.
-        if (updates.name !== undefined || updates.site !== undefined) {
-            const general: any = {};
-            if (updates.name !== undefined) general.name = updates.name;
-            if (updates.site !== undefined) {
-                general.siteId = /^\d+$/.test(updates.site) ? updates.site : await this.resolveSiteIdByName(updates.site);
-            }
-            try {
-                const apiStart = Date.now();
-                const response = await this.client.patch(`/api/v4/computers-inventory-detail/${computerId}`, { general });
-                logApiCall(this.logger, 'PATCH', `/api/v4/computers-inventory-detail/${computerId}`, response.status, Date.now() - apiStart);
-            } catch (error) {
-                if (axios.isAxiosError(error) && error.response?.status === 403) {
-                    throw new Error(`Permission denied (403). The API client may be missing 'Update Computers' permissions in JAMF Pro.`);
-                }
-                this.logger.error('Error updating computer name/site', { nameOrSerial, error: (error as Error).message });
-                logApiCall(this.logger, 'PATCH', `/api/v4/computers-inventory-detail/${computerId}`, undefined, undefined, error as Error);
+                logApiCall(this.logger, 'PATCH', path, undefined, undefined, error as Error);
                 throw error;
             }
         }
 
         this.logger.info('Computer record updated', { nameOrSerial, computerId });
         return { success: true, computerId };
+    }
+
+    // Exact (case-insensitive) name → ID match against a Pro API `{results: [{id, name}]}` list.
+    private async resolveNamedId(data: any, kind: string, name: string): Promise<string> {
+        const items: Array<{ id: string; name: string }> = data?.results ?? data ?? [];
+        const match = items.find((i) => i.name?.toLowerCase() === name.trim().toLowerCase());
+        if (!match) {
+            throw new Error(`${kind} not found: "${name}". Available: ${items.map((i) => i.name).join(', ')}`);
+        }
+        return String(match.id);
+    }
+
+    public async getBuildings() {
+        await this.ensureAuthenticated();
+        try {
+            const apiStart = Date.now();
+            const response = await this.restGet('/api/v1/buildings', { params: { 'page-size': 1000 } });
+            logApiCall(this.logger, 'GET', '/api/v1/buildings', response.status, Date.now() - apiStart);
+            return response.data;
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response?.status === 403) {
+                throw new Error(`Permission denied (403). The API client may be missing 'Read Buildings' permissions in JAMF Pro.`);
+            }
+            this.logger.error('Error fetching buildings', { error: (error as Error).message });
+            logApiCall(this.logger, 'GET', '/api/v1/buildings', undefined, undefined, error as Error);
+            throw error;
+        }
+    }
+
+    // Sends the MDM Erase Device command. Tenant client first: confirmed live 2026-12-14 that
+    // POST /api/v4/computers-inventory/{id}/erase works with JAMF_CLIENT_* (200, returns
+    // {deviceId, commandUuid}). Falls back to the Gateway on 403, the same way restGet() does.
+    // `pin` is only needed for Intel Macs without a T2 chip (Find My-style 6-digit lock PIN);
+    // Apple silicon and T2 Macs ignore it.
+    public async eraseComputer(nameOrSerial: string, pin?: string) {
+        await this.ensureAuthenticated();
+        const computerId = await this.resolveComputerId(nameOrSerial);
+        const body = pin ? { pin } : {};
+        const path = `/api/v4/computers-inventory/${computerId}/erase`;
+        this.logger.info('Sending Erase Device command', { nameOrSerial, computerId });
+        try {
+            const apiStart = Date.now();
+            let response;
+            try {
+                response = await this.client.post(path, body);
+            } catch (error) {
+                if (!(axios.isAxiosError(error) && error.response?.status === 403) || !this.hasPlatformGateway()) throw error;
+                this.logger.warn('Tenant client rejected erase (HTTP 403); retrying via the Platform API Gateway', { computerId });
+                await this.ensurePlatformAuthenticated();
+                response = await this.platformClient.post(toGatewayProPath(path, this.getPlatformTenantId()), body);
+            }
+            logApiCall(this.logger, 'POST', path, response.status, Date.now() - apiStart);
+            return { success: true, computerId, commandUuid: response.data?.commandUuid as string | undefined };
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response?.status === 403) {
+                throw new Error(`Permission denied (403). The API client may be missing 'Send Computer Remote Wipe Command' permissions in JAMF Pro.`);
+            }
+            this.logger.error('Error sending Erase Device command', { nameOrSerial, error: (error as Error).message });
+            logApiCall(this.logger, 'POST', path, undefined, undefined, error as Error);
+            throw error;
+        }
     }
 
     // Deletes a computer record. Gateway-only, deliberately — confirmed live that the two

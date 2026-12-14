@@ -754,17 +754,23 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
             {
                 description:
                     "List JAMF Pro inventory preload records used to pre-populate device information " +
-                    "before enrollment (serial number, asset tag, username, etc.). Paginated.",
+                    "before enrollment (serial number, asset tag, username, etc.). Paginated. Pass serialNumber " +
+                    "to look up one device's record — check this before re-assigning or wiping a Mac, since a " +
+                    "stale preload record re-applies its user at the next enrollment.",
                 inputSchema: {
+                    serialNumber: z.string().optional().describe("Return only the record for this serial number"),
                     page: z.number().int().min(0).default(0).describe("Page number (0-indexed)"),
                     pageSize: z.number().int().min(1).max(200).default(100).describe("Results per page (default: 100)"),
                     response_format: ResponseFormatSchema,
                 },
                 annotations: { readOnlyHint: true, openWorldHint: true },
             },
-            async ({ page = 0, pageSize = 100, response_format = "markdown" }) => {
+            async ({ serialNumber, page = 0, pageSize = 100, response_format = "markdown" }) => {
                 try {
-                    const data = await client.getInventoryPreload(page, pageSize);
+                    const filter = serialNumber
+                        ? `serialNumber=="${serialNumber.trim().toUpperCase().replace(/["\\]/g, "")}"`
+                        : undefined;
+                    const data = await client.getInventoryPreload(page, pageSize, filter);
                     const records: any[] = Array.isArray(data)
                         ? data
                         : (data as any).results ?? [];
@@ -874,16 +880,16 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                     "Can update: assigned username, real name, email, department, building, room, asset tag, the " +
                     "computer's own name, and its site. " +
                     "Only fields you provide will be changed — omitted fields are left as-is. " +
-                    "Note: username/realName/emailAddress/department/building/room/assetTag go through JAMF's " +
-                    "Classic API; name/site go through the modern v4 computers-inventory-detail API — different " +
-                    "endpoints under the hood, but both are applied in one call here.",
+                    "This changes the enrolled record only: if the Mac has an inventory preload record " +
+                    "(jamf_list_inventory_preload with serialNumber), update that too with " +
+                    "jamf_upsert_inventory_preload_record, or the old user comes back at the next enrollment.",
                 inputSchema: {
                     computerNameOrSerial: z.string().describe("Computer display name or serial number"),
                     username: z.string().optional().describe("JAMF username to assign to this computer"),
                     realName: z.string().optional().describe("Full name of the assigned user"),
                     emailAddress: z.string().optional().describe("Email address of the assigned user"),
-                    department: z.string().optional().describe("Department name (must match a JAMF department)"),
-                    building: z.string().optional().describe("Building name (must match a JAMF building)"),
+                    department: z.string().optional().describe("Department name (must match a JAMF department) or numeric ID"),
+                    building: z.string().optional().describe("Building name (must match a JAMF building) or numeric ID"),
                     room: z.string().optional().describe("Room number or name"),
                     assetTag: z.string().optional().describe("Asset tag to assign to this computer"),
                     name: z.string().optional().describe("New computer display name (renames the Jamf record itself, not the assigned user)"),
@@ -1695,6 +1701,45 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                     assertRole(roles, JAMF_WRITE);
                     const result = await client.deleteComputer(computerNameOrSerial);
                     const text = `Successfully deleted computer record for **${computerNameOrSerial}** (ID: ${result.computerId}). This cannot be undone.`;
+                    return { content: [{ type: "text", text }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
+    // ── 22d. jamf_erase_computer ──────────────────────────────────────────────
+    if (hasRole(roles, JAMF_WRITE)) {
+        server.registerTool(
+            "jamf_erase_computer",
+            {
+                description:
+                    "Send the MDM Erase Device (remote wipe) command to one Mac. IRREVERSIBLE once the Mac " +
+                    "receives it. Identified by serial number only (not name) so a stale or duplicate name can't " +
+                    "hit the wrong machine, and requires confirm: true. The command queues until the Mac next " +
+                    "checks in. With an escrowed bootstrap token, Apple silicon/T2 Macs do Erase All Content and " +
+                    "Settings; otherwise it's a full erase. Before wiping a Mac for a new user, update its " +
+                    "inventory preload record, or the old user is re-applied at re-enrollment.",
+                inputSchema: {
+                    serialNumber: z.string().describe("Serial number of the Mac to erase"),
+                    confirm: z.literal(true).describe("Must be true. Confirms the caller intends to wipe this Mac"),
+                    pin: z.string().regex(/^\d{6}$/).optional().describe("6-digit lock PIN. Only used by Intel Macs without a T2 chip"),
+                },
+                annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: true },
+            },
+            async ({ serialNumber, pin }) => {
+                try {
+                    assertRole(roles, JAMF_WRITE);
+                    const serial = serialNumber.trim().toUpperCase();
+                    const lookup = await client.getComputerBySerial(serial);
+                    if (!lookup || lookup.totalCount === 0) return notFound(`serial number "${serial}"`);
+                    const computer: any = lookup.results[0];
+                    const result = await client.eraseComputer(serial, pin);
+                    const text =
+                        `Erase Device command queued for **${computer.general?.name ?? serial}** (serial ${serial}, ` +
+                        `JAMF ID ${result.computerId}). Command UUID: ${result.commandUuid ?? "unknown"}. ` +
+                        `It runs when the Mac next checks in; confirm in the computer's Management History.`;
                     return { content: [{ type: "text", text }] };
                 } catch (err) {
                     return errorResult(err);
