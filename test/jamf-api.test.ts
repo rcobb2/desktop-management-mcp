@@ -51,15 +51,23 @@ function permissionAwareTest(name: string, fn: () => Promise<void>) {
     });
 }
 
-// Jamf Platform API Gateway tools (bulk FileVault, Compliance Benchmarks, Blueprints) need a
-// separate account.jamf.com Integration credential from JAMF_CLIENT_ID/SECRET — optional in
-// this environment, hence the early-return rather than a hard requireEnv() at module load.
+// Jamf Platform API tools need separate account.jamf.com Integration credentials from
+// JAMF_CLIENT_ID/SECRET — optional in this environment, hence the early-return rather than a
+// hard requireEnv() at module load. Tenant-scoped (bulk FileVault, deletes) vs.
+// environment-scoped (Compliance Benchmarks, Blueprints).
 function hasPlatformGateway(): boolean {
     return !!(
         process.env.JAMF_PLATFORM_CLIENT_ID &&
         process.env.JAMF_PLATFORM_CLIENT_SECRET &&
-        process.env.JAMF_PLATFORM_URL &&
         process.env.JAMF_PLATFORM_TENANT_ID
+    );
+}
+
+function hasPlatformEnvironment(): boolean {
+    return !!(
+        process.env.JAMF_PLATFORM_ENV_CLIENT_ID &&
+        process.env.JAMF_PLATFORM_ENV_CLIENT_SECRET &&
+        process.env.JAMF_PLATFORM_ENVIRONMENT_ID
     );
 }
 
@@ -946,7 +954,7 @@ describe("JamfClient", () => {
         });
     });
 
-    // ── Compliance Benchmarks (Platform API Gateway) ─────────────────────────
+    // ── Compliance Benchmarks (Platform API, environment scope) ─────────
     // Confirmed live 2026-07-29 with a real account.jamf.com Integration credential —
     // real baselines catalog returned, and `{benchmarks: []}` for this tenant (no
     // benchmarks configured, not an error). Every test here early-returns (the
@@ -955,7 +963,7 @@ describe("JamfClient", () => {
     // isn't configured in this environment.
     describe("Compliance Benchmarks", () => {
         permissionAwareTest("list compliance baselines returns mSCP catalog", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const data: any = await client.getComplianceBaselines();
             assert.ok(Array.isArray(data.results));
             if (data.results.length > 0) {
@@ -965,7 +973,7 @@ describe("JamfClient", () => {
         });
 
         permissionAwareTest("list compliance benchmarks returns this tenant's configured benchmarks", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const data: any = await client.getComplianceBenchmarks();
             assert.ok(Array.isArray(data.results));
             if (data.results.length > 0) {
@@ -975,7 +983,7 @@ describe("JamfClient", () => {
         });
 
         permissionAwareTest("get compliance benchmark detail returns rules and enforcement mode", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const list: any = await client.getComplianceBenchmarks();
             const first = list.results?.[0];
             if (!first) return; // no benchmarks configured on this tenant to fetch detail for
@@ -987,7 +995,7 @@ describe("JamfClient", () => {
         });
 
         permissionAwareTest("get compliance benchmark devices returns rule pass/fail states", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const list: any = await client.getComplianceBenchmarks();
             const first = list.results?.[0];
             if (!first) return; // no benchmarks configured on this tenant to exercise this test
@@ -1000,13 +1008,13 @@ describe("JamfClient", () => {
         });
     });
 
-    // ── Blueprints (Platform API Gateway) ────────────────────────────────────
+    // ── Blueprints (Platform API, environment scope) ────────────────────
     // Confirmed live 2026-07-29 with a real account.jamf.com Integration credential —
     // 4 real blueprints and 16 real components returned for this tenant. Same
     // early-return convention as Compliance Benchmarks above.
     describe("Blueprints", () => {
         permissionAwareTest("list blueprints returns totalCount/results", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const data: any = await client.getBlueprints();
             assert.equal(typeof data.totalCount, "number");
             assert.ok(Array.isArray(data.results));
@@ -1017,7 +1025,7 @@ describe("JamfClient", () => {
         });
 
         permissionAwareTest("get blueprint detail returns scope/steps and a report", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const list: any = await client.getBlueprints();
             const first = list.results?.[0];
             if (!first) return; // no blueprints configured on this tenant to fetch detail for
@@ -1028,7 +1036,7 @@ describe("JamfClient", () => {
         });
 
         permissionAwareTest("list blueprint components returns the catalog", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const data: any = await client.getBlueprintComponents({ pageSize: 5 });
             assert.equal(typeof data.totalCount, "number");
             assert.ok(Array.isArray(data.results));
@@ -1041,7 +1049,7 @@ describe("JamfClient", () => {
     // ── LAPS (Platform API Gateway) ───────────────────────────────────────────
     describe("LAPS", () => {
         permissionAwareTest("list LAPS accounts returns username/guid fields", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const data: any = await client.getLapsAccounts(TEST_COMPUTER_NAME);
             assert.ok(Array.isArray(data.results));
             if (data.results.length > 0) {
@@ -1053,7 +1061,7 @@ describe("JamfClient", () => {
         // Deliberately does not assert on the password's actual value anywhere — just
         // that a non-empty string comes back — since this is a real, live credential.
         permissionAwareTest("get LAPS password returns a real password field", async () => {
-            if (!hasPlatformGateway()) return;
+            if (!hasPlatformEnvironment()) return;
             const accounts: any = await client.getLapsAccounts(TEST_COMPUTER_NAME);
             const account = accounts.results?.[0];
             if (!account) return; // this fixture computer has no LAPS accounts to test against

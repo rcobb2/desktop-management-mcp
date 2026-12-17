@@ -28,16 +28,18 @@
  *   JAMF_PACKAGE_UPLOAD_DIR    Directory jamf_upload_package is allowed to read files from on this
  *                              server's own filesystem (not the MCP client's). Required for that tool —
  *                              it refuses every call if unset, and rejects any localFilePath outside it.
- *   JAMF_PLATFORM_CLIENT_ID     OAuth2 client-credentials ID for the Jamf Platform API Gateway — a separate
- *   JAMF_PLATFORM_CLIENT_SECRET account.jamf.com Integration credential, NOT the same as JAMF_CLIENT_ID/SECRET
- *                               above. Required only by jamf_list_filevault_status, the jamf_*_compliance_*
- *                               tools, and the jamf_*_blueprint* tools. See jamf-api.ts for details.
- *   JAMF_PLATFORM_URL           Token endpoint for the above credential (e.g. https://us.apigw.jamf.com/auth/token
- *                               — NOT the /oauth2/token path Jamf's own OpenAPI spec documents; the real deployed
- *                               endpoint differs from the spec, confirmed live).
- *   JAMF_PLATFORM_TENANT_ID     Tenant UUID for the Platform API Gateway — distinct from JAMF_URL/this tenant's
- *                               own Jamf Pro instance.
- *   JAMF_PLATFORM_REGION        Optional. Platform API Gateway region: "us" (default), "eu", "apac".
+ *   JAMF_PLATFORM_CLIENT_ID     Tenant-scoped Jamf Platform API Integration (account.jamf.com) — NOT the same
+ *   JAMF_PLATFORM_CLIENT_SECRET as JAMF_CLIENT_ID/SECRET above. Fallback for tenant-client 401/403s and required
+ *                               by the Gateway-only tools (jamf_list_filevault_status, deletes, EA create).
+ *   JAMF_PLATFORM_TENANT_ID     Tenant UUID, sent as the X-Tenant-Id header — distinct from JAMF_URL.
+ *   JAMF_PLATFORM_ENV_CLIENT_ID     Environment-scoped Platform API Integration, required by the
+ *   JAMF_PLATFORM_ENV_CLIENT_SECRET jamf_*_blueprint* and jamf_*_compliance_* tools (Jamf serves those at
+ *                                   environment scope only).
+ *   JAMF_PLATFORM_ENVIRONMENT_ID    Environment UUID, sent as the X-Environment-Id header.
+ *   JAMF_PLATFORM_REGION        Optional. Platform API region: "us" (default), "eu", "apac" — host is
+ *                               https://{region}.api.jamfcloud.com.
+ *   JAMF_PLATFORM_URL           Optional token-endpoint override; default {host}/auth/token. A value on the
+ *                               retired *.apigw.jamf.com host is ignored with a warning.
  *   PORT                       HTTP port to listen on (default: 3001)
  */
 
@@ -3099,8 +3101,8 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                     "it should return results even for a tenant with zero benchmarks configured yet. Read-only — " +
                     "this codebase does not expose creating or deleting a benchmark, since that's a fleet-wide " +
                     "security-posture change requiring an explicit human decision in the JAMF Pro console. " +
-                    "Confirmed live 2026-07-29 (all 14 real catalog baselines returned). Requires " +
-                    "JAMF_PLATFORM_* env vars to be configured (see src/jamf/jamf-api.ts).",
+                    "Requires the environment-scoped Platform API credential (JAMF_PLATFORM_ENV_* + " +
+                    "JAMF_PLATFORM_ENVIRONMENT_ID) with the compliance-benchmarks:read permission (see src/jamf/jamf-api.ts).",
                 inputSchema: {
                     response_format: ResponseFormatSchema,
                 },
@@ -3264,8 +3266,8 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                     "server-side. Read-only; write tools (create/update/deploy/undeploy/delete) are not exposed " +
                     "here since deploying or undeploying a blueprint changes real devices' management state " +
                     "fleet-wide — that needs a deliberate human decision, not implicit exposure via a read tool. " +
-                    "Confirmed live 2026-07-29 (4 real blueprints returned). Requires JAMF_PLATFORM_* env vars " +
-                    "(see src/jamf/jamf-api.ts).",
+                    "Confirmed live 2026-12-17 (7 real blueprints returned). Requires the environment-scoped " +
+                    "Platform API credential (JAMF_PLATFORM_ENV_* + JAMF_PLATFORM_ENVIRONMENT_ID; see src/jamf/jamf-api.ts).",
                 inputSchema: {
                     search: z.string().optional().describe("Search against blueprint name/description"),
                     page: z.number().int().min(0).default(0).describe("Page number (0-indexed, default: 0)"),
@@ -3307,8 +3309,8 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                     "Get full detail for a single Blueprint: scope (target device groups), steps and their " +
                     "component configuration, deployment state, and a status report (succeeded/failed/pending " +
                     "device counts for its last deployment). Use jamf_list_blueprints to find a blueprint ID. " +
-                    "Confirmed live 2026-07-29 (real detail + report for a deployed blueprint). Requires " +
-                    "JAMF_PLATFORM_* env vars (see src/jamf/jamf-api.ts).",
+                    "The report is null for a blueprint that has never been deployed (Jamf returns 404). Requires " +
+                    "the environment-scoped Platform API credential (JAMF_PLATFORM_ENV_*; see src/jamf/jamf-api.ts).",
                 inputSchema: {
                     blueprintId: z.string().describe("Blueprint ID (UUID) — see jamf_list_blueprints"),
                     response_format: ResponseFormatSchema,
@@ -3363,8 +3365,8 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                     "List the catalog of components (payload types) available to build blueprints from — " +
                     "Software Updates, Configuration Profile, Custom Declarations, etc. This is the catalog of " +
                     "what's available, not any particular blueprint's chosen components (see jamf_get_blueprint " +
-                    "for those). Confirmed live 2026-07-29 (16 real components returned). Requires " +
-                    "JAMF_PLATFORM_* env vars (see src/jamf/jamf-api.ts).",
+                    "for those). Confirmed live 2026-12-17 (18 real components returned). Requires the " +
+                    "environment-scoped Platform API credential (JAMF_PLATFORM_ENV_*; see src/jamf/jamf-api.ts).",
                 inputSchema: {
                     page: z.number().int().min(0).default(0).describe("Page number (0-indexed, default: 0)"),
                     pageSize: z.number().int().min(1).max(200).default(100).describe("Results per page (default: 100, max: 200)"),

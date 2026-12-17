@@ -109,62 +109,79 @@ function serializeXmlObjectBody(obj: any): string {
         .join('');
 }
 
+// Token cache expiry: refresh 60s early, or at half-life for short-lived tokens. This
+// tenant's API client tokens live 59s (confirmed 2026-12-17), so a flat 60s buffer
+// made every call mint a fresh token.
+function tokenExpiresAt(expiresInSeconds: number): number {
+    return Date.now() + expiresInSeconds * 1000 - Math.min(60000, expiresInSeconds * 500);
+}
+
 function buildXmlDocument(rootTag: string, body: any): string {
     return `<?xml version="1.0" encoding="UTF-8"?><${rootTag}>${serializeXmlObjectBody(body)}</${rootTag}>`;
 }
 
-// Jamf's Platform API Gateway proxies most of Jamf Pro's own REST API (v1/v2/v3/v4,
-// NOT Classic API) plus platform-native features (Compliance Benchmarks, Blueprints)
-// that don't exist on the tenant's own Jamf Pro instance at all — a distinct host from
-// every other endpoint in this file, and a GENUINELY SEPARATE OAuth2 client-credentials
-// credential from JAMF_CLIENT_ID/SECRET above, not a token-reuse situation. Confirmed
-// live 2026-07-29 against a real account.jamf.com Integration credential
-// (JAMF_PLATFORM_CLIENT_ID/SECRET, exchanged at JAMF_PLATFORM_URL — NOT the
-// `/oauth2/token` path the OpenAPI spec documents; the real deployed token endpoint
-// differs from the spec):
-//   - It has privileges the tenant's own JAMF_CLIENT_ID/SECRET role does NOT: bulk
-//     FileVault (`read:env:filevault`) 403s directly but returns real data through
-//     this Gateway credential.
-//   - Its REST API coverage is broad, not narrow as first assumed — direct live testing
-//     of every non-Classic REST resource this file uses (computers-inventory + detail,
-//     categories, departments, sites, scripts, packages, computer-groups, mobile-devices,
-//     computer-prestages, app-installers, cloud-idp, inventory-preload) all returned 200.
-//     The ONLY confirmed exceptions are Classic API (GET .../api/proclassic/JSSResource/
-//     categories returned a clean 403 BAD_PERMISSIONS) and patch-policies specifically
-//     (GET .../api/pro/v3/tenant/{id}/patch-policies also 403s) — every other REST
-//     resource tested is reachable. restGet(), below, is the shared entry point that
-//     routes a direct-API GET through this Gateway when JAMF_PLATFORM_* is configured,
-//     falling back to the direct client otherwise (so this stays a zero-config-required
-//     optimization, not a new hard dependency).
-// Base host per Jamf's spec (confirmed via jamf-docs MCP's get-server-variables):
-// https://{region}.apigw.jamf.com/api, region defaulting to "us" (also "eu"/"apac").
-// JAMF_PLATFORM_REGION overrides the default for tenants outside the US.
+// Jamf Platform API (formerly the beta "Platform API Gateway") — one OAuth2 host that
+// proxies Jamf Pro's REST API (v1-v4), Classic API, and platform-native features
+// (Blueprints, Compliance Benchmarks, device groups). Every credential here is an
+// account.jamf.com Integration, GENUINELY SEPARATE from JAMF_CLIENT_ID/SECRET.
+//
+// GA shape (verified live 2026-12-17; docs: developer.jamf.com/platform-api, "Pass
+// context in headers"):
+//   - Host https://{region}.api.jamfcloud.com (no /api segment), region "us" default.
+//   - Token: POST {host}/auth/token (form-encoded client_credentials). 900s TTL.
+//   - Scope travels in a header, NOT the path: X-Tenant-Id for tenant-scoped calls
+//     (Jamf Pro /pro/v{n}/... and Classic /proclassic/{resource}), X-Environment-Id
+//     for environment-scoped platform APIs (/blueprints/v1/..., /compliance-benchmarks/v1/...).
+// The beta host https://{region}.apigw.jamf.com/api with /tenant/{tenantId}/ in the path
+// was retired by Jamf in 2026-12; every Gateway call failed until this was moved.
+//
+// Two Integrations, because Jamf only offers platform APIs at environment scope:
+//   - Tenant-scoped (JAMF_PLATFORM_CLIENT_ID/SECRET + JAMF_PLATFORM_TENANT_ID): broad
+//     Jamf Pro REST + Classic coverage, used as restGet()'s fallback and for the few
+//     Gateway-only operations (bulk FileVault, computer/profile delete, EA create, LAPS
+//     fallback). patch-policies is a confirmed exception (403).
+//   - Environment-scoped (JAMF_PLATFORM_ENV_CLIENT_ID/SECRET + JAMF_PLATFORM_ENVIRONMENT_ID):
+//     Blueprints and Compliance Benchmarks. The tenant-scoped credential 403s on these.
 function platformApiBaseUrl(): string {
     const region = process.env.JAMF_PLATFORM_REGION || 'us';
-    return `https://${region}.apigw.jamf.com/api`;
+    return `https://${region}.api.jamfcloud.com`;
 }
 
-// Maps a direct Jamf Pro REST path like "/api/v3/computers-inventory" (or with a
-// trailing segment, e.g. "/api/v3/computers-inventory-detail/123") to its Platform API
-// Gateway mirror, e.g. "/pro/v3/tenant/{tenantId}/computers-inventory-detail/123" —
-// confirmed live 2026-07-29 this is the exact shape the Gateway expects (tenantId
-// inserted immediately after the version segment). Only handles versioned REST paths
-// (`/api/v{n}/...`); Classic API paths (`/JSSResource/...`) are never passed here since
-// the Gateway doesn't have Classic API access at all (see the section comment above).
-function toGatewayProPath(directPath: string, tenantId: string): string {
-    const match = directPath.match(/^\/api(\/v\d+)(\/.*)$/);
-    if (!match) {
-        throw new Error(`toGatewayProPath: cannot map non-versioned-REST path "${directPath}" to the Platform API Gateway`);
-    }
-    return `/pro${match[1]}/tenant/${tenantId}${match[2]}`;
+// Token endpoint for both Platform credentials. JAMF_PLATFORM_URL is still honoured as
+// an override, except when it points at the retired beta host — the deployed secret
+// still holds https://us.apigw.jamf.com/auth/token, which would otherwise break auth.
+function platformTokenUrl(): string {
+    const override = process.env.JAMF_PLATFORM_URL;
+    if (override && !/\.apigw\.jamf\.com/i.test(override)) return override;
+    return `${platformApiBaseUrl()}/auth/token`;
+}
+
+// Maps a direct Jamf Pro path to its Platform API mirror (tenant id goes in the
+// X-Tenant-Id header, not here):
+//   /api/v3/computers-inventory-detail/123  ->  /pro/v3/computers-inventory-detail/123
+//   /JSSResource/ldapservers                 ->  /proclassic/ldapservers
+// Classic paths drop the /JSSResource segment (confirmed live: /proclassic/JSSResource/... 403s).
+function toGatewayPath(directPath: string): string {
+    const rest = directPath.match(/^\/api(\/v\d+\/.*)$/);
+    if (rest) return `/pro${rest[1]}`;
+    const classic = directPath.match(/^\/JSSResource(\/.*)$/);
+    if (classic) return `/proclassic${classic[1]}`;
+    throw new Error(`toGatewayPath: cannot map "${directPath}" to the Jamf Platform API`);
 }
 
 export class JamfClient {
     private client: AxiosInstance;
-    // Platform API Gateway client (see platformApiBaseUrl, above) — used for bulk
-    // FileVault, Compliance Benchmarks, and Blueprints. Authenticated independently of
-    // `client` via ensurePlatformAuthenticated(), its own token, its own lifecycle.
+    // Platform API clients (see platformApiBaseUrl, above), each authenticated
+    // independently of `client` with its own token and lifecycle: platformClient is the
+    // tenant-scoped Integration (X-Tenant-Id), envPlatformClient the environment-scoped
+    // one (X-Environment-Id) used for Blueprints and Compliance Benchmarks.
     private platformClient: AxiosInstance;
+    private envPlatformClient: AxiosInstance;
+    private envPlatformToken: string | null = null;
+    private envPlatformTokenExpiresAt: number = 0;
+    private envPlatformAuthInFlight: Promise<void> | null = null;
+    private envPlatformClientId: string;
+    private envPlatformClientSecret: string;
     private token: string | null = null;
     private tokenExpiresAt: number = 0;
     private platformToken: string | null = null;
@@ -205,16 +222,24 @@ export class JamfClient {
             },
         });
 
-        // Platform Gateway credentials are optional — only jamf_list_filevault_status,
-        // the Compliance Benchmarks tools, and the Blueprints tools need them; every
+        // Platform credentials are optional — only the Gateway-only tools (bulk FileVault,
+        // deletes, EA create, Blueprints, Compliance Benchmarks) need them; every
         // other tool in this file works without them. Missing/empty values are caught
         // lazily in ensurePlatformAuthenticated(), not here, so a client without them
         // configured can still be constructed and used for everything else.
         this.platformClientId = process.env.JAMF_PLATFORM_CLIENT_ID ?? '';
         this.platformClientSecret = process.env.JAMF_PLATFORM_CLIENT_SECRET ?? '';
-        this.platformTokenUrl = process.env.JAMF_PLATFORM_URL ?? '';
+        this.platformTokenUrl = platformTokenUrl();
+        this.envPlatformClientId = process.env.JAMF_PLATFORM_ENV_CLIENT_ID ?? '';
+        this.envPlatformClientSecret = process.env.JAMF_PLATFORM_ENV_CLIENT_SECRET ?? '';
 
+        // Scope headers are set per request (tenantHeaders()/environment client defaults)
+        // so a missing id fails with a clear config error rather than a bare 400.
         this.platformClient = axios.create({
+            baseURL: platformApiBaseUrl(),
+            headers: { 'Accept': 'application/json' },
+        });
+        this.envPlatformClient = axios.create({
             baseURL: platformApiBaseUrl(),
             headers: { 'Accept': 'application/json' },
         });
@@ -227,9 +252,13 @@ export class JamfClient {
         });
 
         // A partly-set optional credential is silently unusable — say so at startup.
-        const platformVars = ['JAMF_PLATFORM_CLIENT_ID', 'JAMF_PLATFORM_CLIENT_SECRET', 'JAMF_PLATFORM_URL', 'JAMF_PLATFORM_TENANT_ID'];
+        const platformVars = ['JAMF_PLATFORM_CLIENT_ID', 'JAMF_PLATFORM_CLIENT_SECRET', 'JAMF_PLATFORM_TENANT_ID'];
+        const envPlatformVars = ['JAMF_PLATFORM_ENV_CLIENT_ID', 'JAMF_PLATFORM_ENV_CLIENT_SECRET', 'JAMF_PLATFORM_ENVIRONMENT_ID'];
         const lapsVars = ['JAMF_LAPS_CLIENT_ID', 'JAMF_LAPS_CLIENT_SECRET'];
-        for (const vars of [platformVars, lapsVars]) {
+        if (/\.apigw\.jamf\.com/i.test(process.env.JAMF_PLATFORM_URL ?? '')) {
+            this.logger.warn(`JAMF_PLATFORM_URL points at the retired apigw.jamf.com host; ignoring it and using ${this.platformTokenUrl}`);
+        }
+        for (const vars of [platformVars, envPlatformVars, lapsVars]) {
             const missing = vars.filter(v => !process.env[v]);
             if (missing.length > 0 && missing.length < vars.length) {
                 this.logger.warn(`Credential partly configured — missing ${missing.join(', ')}; it will not be used`);
@@ -261,8 +290,7 @@ export class JamfClient {
             logApiCall(this.logger, 'POST', '/api/v1/oauth/token', response.status, apiDuration);
 
             this.token = response.data.access_token;
-            // Set expiration time (subtracting a small buffer like 60 seconds)
-            this.tokenExpiresAt = Date.now() + (response.data.expires_in * 1000) - 60000;
+            this.tokenExpiresAt = tokenExpiresAt(response.data.expires_in);
 
             this.client.defaults.headers.common['Authorization'] = `Bearer ${this.token}`;
         } catch (error) {
@@ -278,18 +306,16 @@ export class JamfClient {
         await this.tenantAuthInFlight;
     }
 
-    // Separate OAuth2 client-credentials flow for the Platform API Gateway — confirmed
-    // live 2026-07-29 that this is a genuinely distinct token exchange from the tenant's
-    // own /api/v1/oauth/token above (this Gateway rejects that token, and this token
-    // isn't valid against the tenant's own Jamf Pro API either). Token TTL was 900s (15
-    // min) on a live response — shorter than the tenant token's — so this uses the same
-    // 60s-buffer lazy-refresh pattern as ensureAuthenticated() but on its own schedule.
+    // Separate OAuth2 client-credentials flow for the Platform API — a genuinely distinct
+    // token exchange from the tenant's own /api/v1/oauth/token above (neither token works
+    // on the other's host). Token TTL is 900s (15 min), so this uses the same 60s-buffer
+    // lazy-refresh pattern as ensureAuthenticated() but on its own schedule.
     private async ensurePlatformAuthenticated() {
-        if (!this.platformClientId || !this.platformClientSecret || !this.platformTokenUrl) {
+        if (!this.platformClientId || !this.platformClientSecret) {
             throw new Error(
-                "JAMF_PLATFORM_CLIENT_ID, JAMF_PLATFORM_CLIENT_SECRET, and JAMF_PLATFORM_URL must all be set " +
-                "to use Platform API Gateway tools (bulk FileVault, Compliance Benchmarks, Blueprints) — these " +
-                "come from a separate account.jamf.com Integration credential, not the tenant's own " +
+                "JAMF_PLATFORM_CLIENT_ID and JAMF_PLATFORM_CLIENT_SECRET must be set to use Platform API " +
+                "tools (bulk FileVault, computer/profile delete, extension attribute create) — these come " +
+                "from a separate account.jamf.com Integration credential, not the tenant's own " +
                 "JAMF_CLIENT_ID/JAMF_CLIENT_SECRET."
             );
         }
@@ -298,52 +324,85 @@ export class JamfClient {
         await this.platformAuthInFlight;
     }
 
-    private async authenticatePlatform() {
-        this.logger.info("Authenticating with Jamf Platform API Gateway");
+    // Client-credentials token mint shared by both Platform API Integrations.
+    private async mintPlatformToken(label: string, clientId: string, clientSecret: string) {
+        this.logger.info(`Authenticating with the Jamf Platform API (${label})`);
         try {
             const apiStart = Date.now();
             const response = await axios.post(this.platformTokenUrl,
                 new URLSearchParams({
                     grant_type: 'client_credentials',
-                    client_id: this.platformClientId,
-                    client_secret: this.platformClientSecret
+                    client_id: clientId,
+                    client_secret: clientSecret
                 }), {
                     headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
                 }
             );
             logApiCall(this.logger, 'POST', this.platformTokenUrl, response.status, Date.now() - apiStart);
-            this.platformToken = response.data.access_token;
-            this.platformTokenExpiresAt = Date.now() + (response.data.expires_in * 1000) - 60000;
-            this.platformClient.defaults.headers.common['Authorization'] = `Bearer ${this.platformToken}`;
-            this.logger.info("Jamf Platform API Gateway authentication successful");
+            this.logger.info(`Jamf Platform API authentication successful (${label})`);
+            return {
+                token: response.data.access_token as string,
+                expiresAt: tokenExpiresAt(response.data.expires_in),
+            };
         } catch (error) {
-            this.logger.error("Failed to authenticate with Jamf Platform API Gateway", { error: (error as Error).message });
+            this.logger.error(`Failed to authenticate with the Jamf Platform API (${label})`, { error: (error as Error).message });
             throw error;
         }
     }
 
-    // Reads JAMF_PLATFORM_TENANT_ID — the Platform API Gateway's tenant UUID, distinct
-    // from JAMF_URL/this tenant's own Jamf Pro instance.
-    private getPlatformTenantId(): string {
+    private async authenticatePlatform() {
+        const { token, expiresAt } = await this.mintPlatformToken('tenant', this.platformClientId, this.platformClientSecret);
+        this.platformToken = token;
+        this.platformTokenExpiresAt = expiresAt;
+        this.platformClient.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+    }
+
+    // Environment-scoped Integration for Blueprints and Compliance Benchmarks. Jamf only
+    // serves those at environment scope (X-Environment-Id); the tenant-scoped credential
+    // 403s on them (confirmed live 2026-12-17).
+    private async ensureEnvPlatformAuthenticated() {
+        const environmentId = process.env.JAMF_PLATFORM_ENVIRONMENT_ID;
+        if (!this.envPlatformClientId || !this.envPlatformClientSecret || !environmentId) {
+            throw new Error(
+                "JAMF_PLATFORM_ENV_CLIENT_ID, JAMF_PLATFORM_ENV_CLIENT_SECRET, and JAMF_PLATFORM_ENVIRONMENT_ID " +
+                "must be set to use Blueprints/Compliance Benchmarks tools — Jamf only serves these at " +
+                "environment scope, so they need an environment-scoped account.jamf.com Integration, not " +
+                "the tenant-scoped JAMF_PLATFORM_CLIENT_ID."
+            );
+        }
+        this.envPlatformClient.defaults.headers.common['X-Environment-Id'] = environmentId;
+        if (this.envPlatformToken && Date.now() < this.envPlatformTokenExpiresAt) return;
+        this.envPlatformAuthInFlight ??= this.mintPlatformToken('environment', this.envPlatformClientId, this.envPlatformClientSecret)
+            .then(({ token, expiresAt }) => {
+                this.envPlatformToken = token;
+                this.envPlatformTokenExpiresAt = expiresAt;
+                this.envPlatformClient.defaults.headers.common['Authorization'] = `Bearer ${token}`;
+            })
+            .finally(() => { this.envPlatformAuthInFlight = null; });
+        await this.envPlatformAuthInFlight;
+    }
+
+    // X-Tenant-Id header for tenant-scoped Platform API calls. JAMF_PLATFORM_TENANT_ID is
+    // the Jamf Pro tenant's UUID on the platform, distinct from JAMF_URL.
+    private tenantHeaders(): Record<string, string> {
         const tenantId = process.env.JAMF_PLATFORM_TENANT_ID;
         if (!tenantId) {
             throw new Error(
-                "JAMF_PLATFORM_TENANT_ID is not set. Platform API Gateway tools need this tenant UUID " +
-                "(distinct from JAMF_URL/this tenant's Jamf Pro instance) — see the Platform API Gateway " +
-                "section of src/jamf/jamf-api.ts for details."
+                "JAMF_PLATFORM_TENANT_ID is not set. Tenant-scoped Platform API calls send this UUID " +
+                "in the X-Tenant-Id header — see the Platform API section of src/jamf/jamf-api.ts."
             );
         }
-        return tenantId;
+        return { 'X-Tenant-Id': tenantId };
     }
 
-    // Whether all four Platform API Gateway env vars are configured — used by restGet(),
+    // Whether the tenant-scoped Platform credential is configured — used by restGet(),
     // below, to decide per-call whether the Gateway is even an option. A credential that
     // is configured but rejected is handled separately, in restGet()'s catch — see there.
     private hasPlatformGateway(): boolean {
-        return !!(this.platformClientId && this.platformClientSecret && this.platformTokenUrl && process.env.JAMF_PLATFORM_TENANT_ID);
+        return !!(this.platformClientId && this.platformClientSecret && process.env.JAMF_PLATFORM_TENANT_ID);
     }
 
-    // Shared entry point for every non-Classic REST GET in this file. Uses the tenant
+    // Shared entry point for REST GETs (and Classic GETs that need a fallback). Uses the tenant
     // client (JAMF_CLIENT_*), which can serve every one of these reads, and only falls
     // back to the Platform API Gateway when the tenant client is rejected (401/403) and
     // JAMF_PLATFORM_* is configured. Least privilege: the Gateway credential can also
@@ -351,8 +410,10 @@ export class JamfClient {
     // ordinary reads. (Before 2026-10-15 this was Gateway-first with a fallback latch;
     // before 2026-09-04 it had no fallback, and an expired Gateway secret took down ~30
     // tools that never needed it.) Gateway-ONLY tools (bulk FileVault, Compliance
-    // Benchmarks, Blueprints) don't come through here.
-    private async restGet(directPath: string, config?: { params?: Record<string, any> }) {
+    // Benchmarks, Blueprints) don't come through here. Classic paths (/JSSResource/...)
+    // work too: the tenant client answers a missing Classic privilege with 401, which
+    // takes the re-mint-then-fallback route to /proclassic/... .
+    private async restGet(directPath: string, config?: { params?: Record<string, any>; headers?: Record<string, string> }) {
         try {
             await this.ensureAuthenticated();
             return await this.client.get(directPath, config);
@@ -373,7 +434,10 @@ export class JamfClient {
             }
             this.logger.warn(`Tenant client rejected (HTTP ${status}); retrying via the Platform API Gateway`, { directPath });
             await this.ensurePlatformAuthenticated();
-            return this.platformClient.get(toGatewayProPath(directPath, this.getPlatformTenantId()), config);
+            return this.platformClient.get(toGatewayPath(directPath), {
+                ...config,
+                headers: { ...config?.headers, ...this.tenantHeaders() },
+            });
         }
     }
 
@@ -2235,7 +2299,7 @@ export class JamfClient {
                 if (!(axios.isAxiosError(error) && error.response?.status === 403) || !this.hasPlatformGateway()) throw error;
                 this.logger.warn('Tenant client rejected erase (HTTP 403); retrying via the Platform API Gateway', { computerId });
                 await this.ensurePlatformAuthenticated();
-                response = await this.platformClient.post(toGatewayProPath(path, this.getPlatformTenantId()), body);
+                response = await this.platformClient.post(toGatewayPath(path), body, { headers: this.tenantHeaders() });
             }
             logApiCall(this.logger, 'POST', path, response.status, Date.now() - apiStart);
             return { success: true, computerId, commandUuid: response.data?.commandUuid as string | undefined };
@@ -2258,20 +2322,20 @@ export class JamfClient {
     // /api/v1/computers-inventory/{id}`) gets real auth but a genuine 403 INVALID_PRIVILEGE
     // (this tenant's own API client just lacks a delete privilege). The JAMF_PLATFORM_*
     // Gateway credential is the one path confirmed to work — `DELETE
-    // {baseUrl}/pro/v1/tenant/{tenantId}/computers-inventory/{id}` returned 204 on all 35
-    // records tested live. Unlike restGet()'s opportunistic Gateway-or-direct-client
+    // /pro/v1/computers-inventory/{id}` (X-Tenant-Id header; the retired beta host had the
+    // tenant in the path) returned 204 on all 35 records tested live. Unlike restGet()'s opportunistic Gateway-or-direct-client
     // fallback, this method requires the Gateway outright (via ensurePlatformAuthenticated()
     // throwing if unconfigured) rather than attempting the direct client first, since the
     // direct client is already confirmed not to work for this operation.
     public async deleteComputer(nameOrSerial: string) {
         await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
+        const headers = this.tenantHeaders();
         this.logger.info('Deleting computer record', { nameOrSerial });
         try {
             const computerId = await this.resolveComputerId(nameOrSerial);
             const apiStart = Date.now();
-            const path = `/pro/v1/tenant/${tenantId}/computers-inventory/${computerId}`;
-            const response = await this.platformClient.delete(path);
+            const path = `/pro/v1/computers-inventory/${computerId}`;
+            const response = await this.platformClient.delete(path, { headers });
             logApiCall(this.logger, 'DELETE', path, response.status, Date.now() - apiStart);
             this.logger.info('Computer record deleted', { nameOrSerial, computerId });
             return { success: true, computerId };
@@ -3181,29 +3245,17 @@ export class JamfClient {
     // computercommands (gap #9/#21) — this Classic API sub-resource rejects OAuth
     // client-credentials auth entirely for DELETE, same as those. But unlike computers,
     // there's no modern (v1/v3) REST equivalent for macOS configuration profiles to fall
-    // back to via the Gateway's normal `/pro/v{n}/tenant/{tenantId}/...` mapping (Classic
-    // API only, no `restGet()`-style mirror exists). Testing the Gateway's OWN Classic API
-    // access (`platform-api=Classic API` in Jamf's OpenAPI specs) found the CLAUDE.md note
-    // above marking Classic API as one of only two things this Gateway credential can't
-    // reach was itself based on a malformed path — `GET /api/proclassic/JSSResource/categories`
-    // (no tenant segment, stray `/JSSResource/` prefix) does 403 with BAD_PERMISSIONS, but
-    // the spec's actual documented shape is base URL `https://{region}.apigw.jamf.com/api/proclassic`
-    // + path `/tenant/{tenantId}/{resource}` — NO `/JSSResource/` segment at all. Retried
-    // `GET {base}/proclassic/tenant/{tenantId}/categories` with that corrected shape and got a
-    // clean 200 with real category data — meaning the Gateway DOES have Classic API access,
-    // the earlier "confirmed exception" was a path-shape bug in how it was tested, not a real
-    // permission boundary. The same corrected shape applied to DELETE
-    // (`{base}/proclassic/tenant/{tenantId}/osxconfigurationprofiles/id/{id}`) returned a
-    // clean 200 and was confirmed live end-to-end (create via upsertConfigurationProfile,
-    // delete via this method, verified gone via a follow-up getConfigurationProfileDetail
-    // 404) against a real throwaway unscoped profile. This likely also reopens gap #1's
-    // "known permission gap" (no delete for Scripts/Policies/Smart Groups via the direct
-    // client) as something worth re-testing through this same corrected Gateway Classic
-    // path — not done here, out of scope for this change, but flagged as a real lead.
+    // back to via the Gateway's /pro/v{n}/... mirror. The Gateway's own Classic API mirror
+    // does work: `DELETE /proclassic/osxconfigurationprofiles/id/{id}` (X-Tenant-Id header,
+    // NO /JSSResource segment — that shape 403s) was confirmed live end-to-end against a
+    // throwaway unscoped profile on the beta host (2026-08-06, then
+    // /api/proclassic/tenant/{tenantId}/...). GET /proclassic/categories confirmed 200 on
+    // the GA host 2026-12-17. This likely also reopens gap #1's "known permission gap" (no
+    // delete for Scripts/Policies/Smart Groups via the direct client) — not re-tested.
     public async deleteConfigurationProfile(nameOrId: string) {
         await this.ensureAuthenticated();
         await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
+        const headers = this.tenantHeaders();
         let id: string;
         let name = nameOrId;
         if (/^\d+$/.test(nameOrId)) {
@@ -3217,8 +3269,8 @@ export class JamfClient {
         this.logger.info('Deleting configuration profile', { nameOrId, id });
         try {
             const apiStart = Date.now();
-            const path = `/proclassic/tenant/${tenantId}/osxconfigurationprofiles/id/${id}`;
-            const response = await this.platformClient.delete(path);
+            const path = `/proclassic/osxconfigurationprofiles/id/${id}`;
+            const response = await this.platformClient.delete(path, { headers });
             logApiCall(this.logger, 'DELETE', path, response.status, Date.now() - apiStart);
             this.logger.info('Configuration profile deleted', { id, name });
             return { success: true, id, name };
@@ -3227,7 +3279,7 @@ export class JamfClient {
                 throw new Error(`Configuration profile "${nameOrId}" not found.`);
             }
             this.logger.error('Error deleting configuration profile', { nameOrId, error: (error as Error).message });
-            logApiCall(this.logger, 'DELETE', `/proclassic/tenant/${tenantId}/osxconfigurationprofiles/id/${id}`, undefined, undefined, error as Error);
+            logApiCall(this.logger, 'DELETE', `/proclassic/osxconfigurationprofiles/id/${id}`, undefined, undefined, error as Error);
             throw error;
         }
     }
@@ -3323,7 +3375,7 @@ export class JamfClient {
         enabled?: boolean;
     }) {
         await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
+        const headers = this.tenantHeaders();
         this.logger.info('Creating computer extension attribute', { name: params.name, inputType: params.inputType });
 
         const body: any = {
@@ -3340,14 +3392,14 @@ export class JamfClient {
 
         try {
             const apiStart = Date.now();
-            const path = `/pro/v1/tenant/${tenantId}/computer-extension-attributes`;
-            const response = await this.platformClient.post(path, body);
+            const path = '/pro/v1/computer-extension-attributes';
+            const response = await this.platformClient.post(path, body, { headers });
             logApiCall(this.logger, 'POST', path, response.status, Date.now() - apiStart);
             this.logger.info('Computer extension attribute created', { name: params.name, id: response.data?.id });
             return response.data;
         } catch (error) {
             this.logger.error('Error creating computer extension attribute', { name: params.name, error: (error as Error).message });
-            logApiCall(this.logger, 'POST', `/pro/v1/tenant/${tenantId}/computer-extension-attributes`, undefined, undefined, error as Error);
+            logApiCall(this.logger, 'POST', '/pro/v1/computer-extension-attributes', undefined, undefined, error as Error);
             throw error;
         }
     }
@@ -3375,7 +3427,10 @@ export class JamfClient {
 
     // ── LDAP directory search/import ──────────────────────────────────────────
     // All Classic API — confirmed against developer.jamf.com there is no modern
-    // (v1/v2) equivalent for LDAP server search. Response field names for
+    // (v1/v2) equivalent for LDAP server search. Routed through restGet(): this
+    // tenant's JAMF_CLIENT_* role lacks Read LDAP Servers (Classic answers that with a
+    // pre-auth 401 HTML page, confirmed live 2026-12-17), so these fall back to the
+    // Platform API's /proclassic/ldapservers mirror, which returns 200. Response field names for
     // /user and /group searches (e.g. `username`, `realname`, `email_address`)
     // vary by how the LDAP server's attribute mappings are configured in Jamf
     // Pro, so callers should treat the raw match as authoritative over any
@@ -3385,7 +3440,7 @@ export class JamfClient {
         this.logger.info('Fetching LDAP servers');
         try {
             const apiStart = Date.now();
-            const response = await this.client.get('/JSSResource/ldapservers', {
+            const response = await this.restGet('/JSSResource/ldapservers', {
                 headers: { Accept: 'application/json' }
             });
             logApiCall(this.logger, 'GET', '/JSSResource/ldapservers', response.status, Date.now() - apiStart);
@@ -3406,7 +3461,7 @@ export class JamfClient {
         this.logger.info('Searching LDAP users', { serverId, username });
         try {
             const apiStart = Date.now();
-            const response = await this.client.get(
+            const response = await this.restGet(
                 `/JSSResource/ldapservers/id/${serverId}/user/${encodeURIComponent(username)}`,
                 { headers: { Accept: 'application/json' } }
             );
@@ -3430,7 +3485,7 @@ export class JamfClient {
         this.logger.info('Searching LDAP groups', { serverId, groupName });
         try {
             const apiStart = Date.now();
-            const response = await this.client.get(
+            const response = await this.restGet(
                 `/JSSResource/ldapservers/id/${serverId}/group/${encodeURIComponent(groupName)}`,
                 { headers: { Accept: 'application/json' } }
             );
@@ -3454,7 +3509,7 @@ export class JamfClient {
         this.logger.info('Checking LDAP group membership', { serverId, groupName, username });
         try {
             const apiStart = Date.now();
-            const response = await this.client.get(
+            const response = await this.restGet(
                 `/JSSResource/ldapservers/id/${serverId}/group/${encodeURIComponent(groupName)}/user/${encodeURIComponent(username)}`,
                 { headers: { Accept: 'application/json' } }
             );
@@ -3773,17 +3828,18 @@ export class JamfClient {
     // the tenant's own direct Jamf Pro API — the tenant's own JAMF_CLIENT_ID/SECRET
     // role 403s against this exact endpoint (missing 'View Disk Encryption Recovery
     // Key'), but the Platform Gateway credential's account.jamf.com Integration was
-    // granted that privilege (`read:env:filevault`) and returns real data (confirmed
-    // against this tenant: 49 computers). Same response shape as the direct v4
-    // endpoint, just proxied through a different host/credential.
+    // granted that privilege (`read:env:filevault`) and returns real data (405
+    // computers on 2026-12-17, page-size 100 and 200 both fine). Same response shape as
+    // the direct v4 endpoint: GET /pro/v4/computers-inventory/filevault + X-Tenant-Id.
     public async getFilevaultStatusBulk(page?: number, pageSize?: number) {
         await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
+        const headers = this.tenantHeaders();
         this.logger.info('Fetching bulk FileVault status via Platform API Gateway', { page: page ?? 0, pageSize: pageSize ?? 100 });
         try {
             const apiStart = Date.now();
-            const path = `/pro/v4/tenant/${tenantId}/computers-inventory/filevault`;
+            const path = '/pro/v4/computers-inventory/filevault';
             const response = await this.platformClient.get(path, {
+                headers,
                 params: { page: page ?? 0, 'page-size': pageSize ?? 100 }
             });
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
@@ -3799,7 +3855,7 @@ export class JamfClient {
                 throw new Error(`Permission denied (${status}). The Platform API Gateway credential (JAMF_PLATFORM_CLIENT_ID) may be missing the 'read:env:filevault' privilege on its account.jamf.com Integration.`);
             }
             this.logger.error('Error fetching bulk FileVault status', { page, pageSize, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/pro/v4/tenant/${tenantId}/computers-inventory/filevault`, undefined, undefined, error as Error);
+            logApiCall(this.logger, 'GET', '/pro/v4/computers-inventory/filevault', undefined, undefined, error as Error);
             throw error;
         }
     }
@@ -3812,7 +3868,7 @@ export class JamfClient {
     //      Computers + View Local Admin Password) made 2026-08-06 for bootstrap-token
     //      escrow. Hits the tenant's own /api/v2/local-admin-password/... directly.
     //   2. The JAMF_PLATFORM_* Gateway credential, via its mirrored
-    //      /pro/v2/tenant/{tenantId}/local-admin-password/... path.
+    //      /pro/v2/local-admin-password/... path (X-Tenant-Id header).
     // Before 2026-10-15 LAPS used the Gateway only, so when that credential died
     // (401 at token mint, 2026-09-04 → 2026-10-15) LAPS went down with it and the
     // LAPS-password-into-SSH troubleshooting workflow had no path at all, even though
@@ -3857,7 +3913,7 @@ export class JamfClient {
         logAuth(this.logger, 'success', 'jamf-laps');
         logApiCall(this.logger, 'POST', '/api/v1/oauth/token', response.status, Date.now() - apiStart);
         this.lapsToken = response.data.access_token;
-        this.lapsTokenExpiresAt = Date.now() + (response.data.expires_in * 1000) - 60000;
+        this.lapsTokenExpiresAt = tokenExpiresAt(response.data.expires_in);
         this.lapsClient.defaults.headers.common['Authorization'] = `Bearer ${this.lapsToken}`;
     }
 
@@ -3884,7 +3940,7 @@ export class JamfClient {
             );
         }
         await this.ensurePlatformAuthenticated();
-        return this.platformClient.get(toGatewayProPath(directPath, this.getPlatformTenantId()));
+        return this.platformClient.get(toGatewayPath(directPath), { headers: this.tenantHeaders() });
     }
 
     private lapsPermissionError(status: number): Error {
@@ -3980,9 +4036,12 @@ export class JamfClient {
         }
     }
 
-    // ─── Compliance Benchmarks (Platform API Gateway, Beta) ─────────────────
-    // CONFIRMED LIVE 2026-07-29 against a real account.jamf.com Integration
-    // credential (see the Platform API Gateway section at the top of this file):
+    // ─── Compliance Benchmarks (Platform API, environment scope) ────────────
+    // Environment-scoped since the GA Platform API (X-Environment-Id, via
+    // envPlatformClient). As of 2026-12-17 the prod environment Integration 403s here
+    // (BAD_PERMISSIONS) — it needs the Compliance Benchmarks read permission added in
+    // account.jamf.com. Beta-host history: CONFIRMED LIVE 2026-07-29 against the
+    // tenant-scoped credential (see the Platform API section at the top of this file):
     // getComplianceBaselines returns Jamf's real 14-baseline mSCP catalog (CIS,
     // NIST, CMMC, DISA-STIG, etc.), and getComplianceBenchmarks returns `{benchmarks:
     // []}` — real API access confirmed, this tenant simply hasn't configured any
@@ -3992,55 +4051,53 @@ export class JamfClient {
     // not implemented — creating/deleting a fleet-wide compliance benchmark is a real
     // security-posture change that needs an explicit human decision in the JAMF Pro
     // console, not something to expose as an MCP tool.
-    // GET /v1/tenant/{tenantId}/baselines — Jamf's catalog of available mSCP
+    // GET /v1/baselines — Jamf's catalog of available mSCP
     // baselines (CIS Level 1/2, NIST 800-53/800-171, etc.) a tenant can build a
     // benchmark from. Not itself tenant-configuration-dependent, so this should
     // return results even for a tenant with zero benchmarks configured yet.
     // CONFIRMED LIVE 2026-07-29 — returned all 14 real catalog baselines.
     public async getComplianceBaselines() {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Compliance Benchmarks baselines', { tenantId });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Compliance Benchmarks baselines');
         try {
             const apiStart = Date.now();
-            const path = `/compliance-benchmarks/v1/tenant/${tenantId}/baselines`;
-            const response = await this.platformClient.get(path);
+            const path = `/compliance-benchmarks/v1/baselines`;
+            const response = await this.envPlatformClient.get(path);
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
             const baselines = response.data.baselines ?? [];
             this.logger.info('Compliance Benchmarks baselines retrieved', { count: baselines.length });
             return { totalCount: baselines.length, results: baselines };
         } catch (error) {
-            this.logger.error('Error fetching Compliance Benchmarks baselines', { tenantId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/tenant/${tenantId}/baselines`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Compliance Benchmarks baselines', { error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/baselines`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // GET /v1/tenant/{tenantId}/benchmarks — this tenant's own configured
+    // GET /v1/benchmarks — this tenant's own configured
     // benchmarks (if any). No pagination in the documented spec — Jamf returns
     // the full list in one response, unlike the mobile-device/computer-scale
     // endpoints elsewhere in this file. CONFIRMED LIVE 2026-07-29 — returns
     // `{benchmarks: []}` for this tenant (no benchmarks configured yet, not an error).
     public async getComplianceBenchmarks() {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Compliance Benchmarks list', { tenantId });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Compliance Benchmarks list');
         try {
             const apiStart = Date.now();
-            const path = `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks`;
-            const response = await this.platformClient.get(path);
+            const path = `/compliance-benchmarks/v1/benchmarks`;
+            const response = await this.envPlatformClient.get(path);
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
             const benchmarks = response.data.benchmarks ?? [];
             this.logger.info('Compliance Benchmarks list retrieved', { count: benchmarks.length });
             return { totalCount: benchmarks.length, results: benchmarks };
         } catch (error) {
-            this.logger.error('Error fetching Compliance Benchmarks list', { tenantId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Compliance Benchmarks list', { error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/benchmarks`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // GET /v1/tenant/{tenantId}/benchmarks/{id} — a single benchmark's full
+    // GET /v1/benchmarks/{id} — a single benchmark's full
     // detail, including its embedded `rules` array (per Jamf's spec, the detail
     // response already contains every rule inline — there's no need for a
     // separate call to the sibling /benchmarks/{id}/rules endpoint just to list
@@ -4053,21 +4110,20 @@ export class JamfClient {
     // benchmarks to fetch a real detail for, so the 404 branch is exercised
     // rather than the success branch — still a real, confirmed round-trip).
     public async getComplianceBenchmarkDetail(benchmarkId: string) {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Compliance Benchmark detail', { tenantId, benchmarkId });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Compliance Benchmark detail', { benchmarkId });
         try {
             const apiStart = Date.now();
-            const path = `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks/${benchmarkId}`;
-            const response = await this.platformClient.get(path);
+            const path = `/compliance-benchmarks/v1/benchmarks/${benchmarkId}`;
+            const response = await this.envPlatformClient.get(path);
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
             const benchmark = response.data;
 
             let compliancePercentage: number | null = null;
             try {
-                const pctPath = `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks/${benchmarkId}/compliance-percentage`;
+                const pctPath = `/compliance-benchmarks/v1/benchmarks/${benchmarkId}/compliance-percentage`;
                 const pctStart = Date.now();
-                const pctResponse = await this.platformClient.get(pctPath);
+                const pctResponse = await this.envPlatformClient.get(pctPath);
                 logApiCall(this.logger, 'GET', pctPath, pctResponse.status, Date.now() - pctStart);
                 compliancePercentage = pctResponse.data?.compliancePercentage ?? null;
             } catch (pctError) {
@@ -4084,13 +4140,13 @@ export class JamfClient {
             if (axios.isAxiosError(error) && error.response?.status === 404) {
                 return null;
             }
-            this.logger.error('Error fetching Compliance Benchmark detail', { tenantId, benchmarkId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks/${benchmarkId}`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Compliance Benchmark detail', { benchmarkId, error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/benchmarks/${benchmarkId}`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // GET /v1/tenant/{tenantId}/benchmarks/{id}/devices — per-rule device
+    // GET /v1/benchmarks/{id}/devices — per-rule device
     // drill-down (which devices passed/failed one specific rule of one specific
     // benchmark report). Kept as its own tool/method rather than folded into
     // getComplianceBenchmarkDetail — it needs an additional required rule ID and
@@ -4102,9 +4158,8 @@ export class JamfClient {
         deviceSearch?: string;
         ruleResult?: 'PASSED' | 'FAILED' | 'UNKNOWN';
     }) {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Compliance Benchmark rule devices', { tenantId, benchmarkId, ruleId });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Compliance Benchmark rule devices', { benchmarkId, ruleId });
         try {
             const params: Record<string, any> = {
                 'rule-id': ruleId,
@@ -4115,37 +4170,36 @@ export class JamfClient {
             if (options?.ruleResult) params['rule-result'] = options.ruleResult;
 
             const apiStart = Date.now();
-            const path = `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks/${benchmarkId}/devices`;
-            const response = await this.platformClient.get(path, { params });
+            const path = `/compliance-benchmarks/v1/benchmarks/${benchmarkId}/devices`;
+            const response = await this.envPlatformClient.get(path, { params });
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
             const results = response.data.results ?? [];
             this.logger.info('Compliance Benchmark rule devices retrieved', { count: results.length, totalCount: response.data.totalCount });
             return { totalCount: response.data.totalCount ?? results.length, results };
         } catch (error) {
-            this.logger.error('Error fetching Compliance Benchmark rule devices', { tenantId, benchmarkId, ruleId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/tenant/${tenantId}/benchmarks/${benchmarkId}/devices`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Compliance Benchmark rule devices', { benchmarkId, ruleId, error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/compliance-benchmarks/v1/benchmarks/${benchmarkId}/devices`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // ─── Blueprints (Platform API Gateway) ──────────────────────────────────
-    // Jamf's declarative-device-management feature — CONFIRMED LIVE 2026-07-29
-    // against the same Platform API Gateway credential as Compliance Benchmarks
-    // above (real data: 4 blueprints, 16 blueprint components, full detail+report
-    // round-trips). Read-only, matching the Compliance Benchmarks convention:
+    // ─── Blueprints (Platform API, environment scope) ───────────────────────
+    // Jamf's declarative-device-management feature. Environment-scoped since the GA
+    // Platform API: GET /blueprints/v1/... with X-Environment-Id, using the
+    // environment-scoped Integration (JAMF_PLATFORM_ENV_*). CONFIRMED LIVE 2026-12-17
+    // (7 blueprints, 18 components); the tenant-scoped credential 403s here. Read-only, matching the Compliance Benchmarks convention:
     // create/update/delete/deploy/undeploy are NOT implemented here — deploying or
     // undeploying a blueprint changes real devices' management state fleet-wide,
     // a decision that needs a deliberate human choice in the JAMF Pro console (or a
     // future, explicitly-requested write tool), not something to expose implicitly
     // via a read-tool refactor.
 
-    // GET /v1/tenant/{tenantId}/blueprints — list this tenant's blueprints (name,
+    // GET /v1/blueprints — list this tenant's blueprints (name,
     // deployment state, last deployment result). Optional `search` matches against
     // name/description server-side.
     public async getBlueprints(options?: { search?: string; page?: number; pageSize?: number }) {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Blueprints list', { tenantId, search: options?.search });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Blueprints list', { search: options?.search });
         try {
             const params: Record<string, any> = {
                 page: options?.page ?? 0,
@@ -4154,40 +4208,39 @@ export class JamfClient {
             if (options?.search) params.search = options.search;
 
             const apiStart = Date.now();
-            const path = `/blueprints/v1/tenant/${tenantId}/blueprints`;
-            const response = await this.platformClient.get(path, { params });
+            const path = `/blueprints/v1/blueprints`;
+            const response = await this.envPlatformClient.get(path, { params });
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
             const results = response.data.results ?? [];
             this.logger.info('Blueprints list retrieved', { count: results.length, totalCount: response.data.totalCount });
             return { totalCount: response.data.totalCount ?? results.length, results };
         } catch (error) {
-            this.logger.error('Error fetching Blueprints list', { tenantId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/blueprints/v1/tenant/${tenantId}/blueprints`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Blueprints list', { error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/blueprints/v1/blueprints`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // GET /v1/tenant/{tenantId}/blueprints/{id} — full detail (scope, steps,
+    // GET /v1/blueprints/{id} — full detail (scope, steps,
     // component configuration). Also folds in the blueprint's status report
     // (succeeded/failed/pending device counts) as a best-effort extra field, same
     // pattern as getComplianceBenchmarkDetail folding in compliance-percentage —
     // a report fetch failure doesn't fail the whole detail call.
     public async getBlueprintDetail(blueprintId: string) {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Blueprint detail', { tenantId, blueprintId });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Blueprint detail', { blueprintId });
         try {
             const apiStart = Date.now();
-            const path = `/blueprints/v1/tenant/${tenantId}/blueprints/${blueprintId}`;
-            const response = await this.platformClient.get(path);
+            const path = `/blueprints/v1/blueprints/${blueprintId}`;
+            const response = await this.envPlatformClient.get(path);
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
             const blueprint = response.data;
 
             let report: any = null;
             try {
-                const reportPath = `/blueprints/v1/tenant/${tenantId}/blueprints/${blueprintId}/report`;
+                const reportPath = `/blueprints/v1/blueprints/${blueprintId}/report`;
                 const reportStart = Date.now();
-                const reportResponse = await this.platformClient.get(reportPath);
+                const reportResponse = await this.envPlatformClient.get(reportPath);
                 logApiCall(this.logger, 'GET', reportPath, reportResponse.status, Date.now() - reportStart);
                 report = reportResponse.data;
             } catch (reportError) {
@@ -4200,25 +4253,24 @@ export class JamfClient {
             if (axios.isAxiosError(error) && error.response?.status === 404) {
                 return null;
             }
-            this.logger.error('Error fetching Blueprint detail', { tenantId, blueprintId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/blueprints/v1/tenant/${tenantId}/blueprints/${blueprintId}`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Blueprint detail', { blueprintId, error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/blueprints/v1/blueprints/${blueprintId}`, undefined, undefined, error as Error);
             throw error;
         }
     }
 
-    // GET /v1/tenant/{tenantId}/blueprint-components — the catalog of components
+    // GET /v1/blueprint-components — the catalog of components
     // (payload types) available to build blueprints from (Software Updates,
     // Configuration Profile, Custom Declarations, etc.), not this tenant's own
     // blueprints' chosen components — same "catalog vs. configured" split as
     // getComplianceBaselines vs. getComplianceBenchmarks above.
     public async getBlueprintComponents(options?: { page?: number; pageSize?: number }) {
-        await this.ensurePlatformAuthenticated();
-        const tenantId = this.getPlatformTenantId();
-        this.logger.info('Fetching Blueprint components catalog', { tenantId });
+        await this.ensureEnvPlatformAuthenticated();
+        this.logger.info('Fetching Blueprint components catalog');
         try {
             const apiStart = Date.now();
-            const path = `/blueprints/v1/tenant/${tenantId}/blueprint-components`;
-            const response = await this.platformClient.get(path, {
+            const path = `/blueprints/v1/blueprint-components`;
+            const response = await this.envPlatformClient.get(path, {
                 params: { page: options?.page ?? 0, 'page-size': options?.pageSize ?? 100 }
             });
             logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
@@ -4226,8 +4278,8 @@ export class JamfClient {
             this.logger.info('Blueprint components retrieved', { count: results.length, totalCount: response.data.totalCount });
             return { totalCount: response.data.totalCount ?? results.length, results };
         } catch (error) {
-            this.logger.error('Error fetching Blueprint components', { tenantId, error: (error as Error).message });
-            logApiCall(this.logger, 'GET', `/blueprints/v1/tenant/${tenantId}/blueprint-components`, undefined, undefined, error as Error);
+            this.logger.error('Error fetching Blueprint components', { error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/blueprints/v1/blueprint-components`, undefined, undefined, error as Error);
             throw error;
         }
     }

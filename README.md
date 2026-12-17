@@ -66,10 +66,11 @@ Injected by `bws run` from your BWS project (see `bws-secrets.map`):
 - `JAMF_MCP_AUTH_TOKEN` — bearer token(s) MCP clients must present (comma-separated to allow rotation)
 - `JAMF_MCP_PUBLIC_URL` — this server's externally-visible origin, e.g. `https://jamf-mcp.colgate.edu` (required only when `ENTRA_OAUTH_ENABLED=true`, used to build RFC 9728 resource metadata)
 - `JAMF_PACKAGE_UPLOAD_DIR` — directory `jamf_upload_package` may read files from on this server's own filesystem. Optional since staged uploads (see below): `jamf_upload_package` also accepts files staged via `PUT /uploads`. Paths outside both directories are refused.
-- `JAMF_PLATFORM_CLIENT_ID` / `JAMF_PLATFORM_CLIENT_SECRET` — OAuth2 client-credentials pair for the Jamf Platform API Gateway, from a separate account.jamf.com Integration (not the same as `JAMF_CLIENT_ID`/`JAMF_CLIENT_SECRET`). Required by `jamf_list_filevault_status`, the `jamf_*_compliance_*` tools, and the `jamf_*_blueprint*` tools; see `src/jamf/jamf-api.ts` for details.
-- `JAMF_PLATFORM_URL` — token endpoint for the above credential (e.g. `https://us.apigw.jamf.com/auth/token`)
-- `JAMF_PLATFORM_TENANT_ID` — tenant UUID for the Platform API Gateway (distinct from `JAMF_URL`)
-- `JAMF_PLATFORM_REGION` — optional, Platform API Gateway region (`"us"` default, `"eu"`, `"apac"`)
+- `JAMF_PLATFORM_CLIENT_ID` / `JAMF_PLATFORM_CLIENT_SECRET` — tenant-scoped Jamf Platform API Integration from account.jamf.com (not the same as `JAMF_CLIENT_ID`/`JAMF_CLIENT_SECRET`). Fallback when the tenant client is rejected, and required by `jamf_list_filevault_status`, `jamf_delete_computer`, `jamf_delete_configuration_profile`, and `jamf_create_extension_attribute`; see `src/jamf/jamf-api.ts` for details.
+- `JAMF_PLATFORM_TENANT_ID` — tenant UUID, sent as the `X-Tenant-Id` header (distinct from `JAMF_URL`)
+- `JAMF_PLATFORM_ENV_CLIENT_ID` / `JAMF_PLATFORM_ENV_CLIENT_SECRET` / `JAMF_PLATFORM_ENVIRONMENT_ID` — environment-scoped Platform API Integration plus environment UUID (`X-Environment-Id`). Required by the `jamf_*_blueprint*` and `jamf_*_compliance_*` tools, which Jamf serves at environment scope only.
+- `JAMF_PLATFORM_REGION` — optional, Platform API region (`"us"` default, `"eu"`, `"apac"`); host is `https://{region}.api.jamfcloud.com`
+- `JAMF_PLATFORM_URL` — optional token-endpoint override (default `{host}/auth/token`); a value on the retired `*.apigw.jamf.com` host is ignored
 
 **Microsoft Intune:**
 - `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` — Graph app-only client credentials for device data; unrelated to the Entra auth vars below
@@ -270,7 +271,7 @@ The write tools below require the `Jamf.Write` role under Entra auth. `jamf_crea
 | `jamf_get_blueprint` | Blueprint detail: scope, steps/components, deployment state, status report | `blueprintId` |
 | `jamf_list_blueprint_components` | Catalog of component types available to build blueprints from | `page?`, `pageSize?` |
 
-Compliance Benchmarks, Blueprints, and `jamf_list_filevault_status` all hit the Jamf Platform API Gateway — a different host *and* a different OAuth2 credential (`JAMF_PLATFORM_*`) from every other JAMF tool in this file. Confirmed live 2026-07-29 against a real account.jamf.com Integration credential; see `bws-secrets.map` and the "Platform API Gateway" section of `src/jamf/jamf-api.ts` for details.
+Compliance Benchmarks, Blueprints, and `jamf_list_filevault_status` all hit the Jamf Platform API (`https://{region}.api.jamfcloud.com`) — a different host *and* different OAuth2 credentials (`JAMF_PLATFORM_*`) from every other JAMF tool in this file. Blueprints and Compliance Benchmarks need the environment-scoped credential (`JAMF_PLATFORM_ENV_*`); the rest use the tenant-scoped one. Jamf retired the beta `apigw.jamf.com` host in 2026-12; see `bws-secrets.map` and the "Platform API" section of `src/jamf/jamf-api.ts` for details.
 
 ### Microsoft Intune Tools
 

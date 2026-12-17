@@ -38,9 +38,8 @@ function makeClient(tenantResults: unknown[], { gateway = true } = {}) {
     const c: any = new JamfClient();
     c.platformClientId = gateway ? "gw-id" : "";
     c.platformClientSecret = gateway ? "gw-secret" : "";
-    c.platformTokenUrl = gateway ? "https://us.apigw.jamf.com/auth/token" : "";
 
-    const calls = { tenantMint: 0, tenant: 0, gateway: 0, gatewayPaths: [] as string[] };
+    const calls = { tenantMint: 0, tenant: 0, gateway: 0, gatewayPaths: [] as string[], gatewayHeaders: [] as any[] };
     c.authenticate = async () => { calls.tenantMint++; c.token = "t"; c.tokenExpiresAt = Date.now() + 60_000; };
     c.ensurePlatformAuthenticated = async () => {};
     c.client = {
@@ -50,8 +49,13 @@ function makeClient(tenantResults: unknown[], { gateway = true } = {}) {
             return { data: r };
         },
     };
-    c.platformClient = { get: async (p: string) => { calls.gateway++; calls.gatewayPaths.push(p); return { data: "gateway" }; } };
-    c.logger = { info() {}, warn() {}, error() {} };
+    c.platformClient = {
+        get: async (p: string, cfg?: any) => {
+            calls.gateway++; calls.gatewayPaths.push(p); calls.gatewayHeaders.push(cfg?.headers);
+            return { data: "gateway" };
+        },
+    };
+    c.logger = { service: "jamf-api", info() {}, warn() {}, error() {}, debug() {} };
     return { c, calls };
 }
 
@@ -66,7 +70,17 @@ describe("restGet credential routing", () => {
     test("falls back to the Gateway when the tenant client gets 403", async () => {
         const { c, calls } = makeClient([httpError(403)]);
         assert.equal((await c.restGet("/api/v1/scripts")).data, "gateway");
-        assert.deepEqual(calls.gatewayPaths, ["/pro/v1/tenant/tenant-uuid/scripts"]);
+        assert.deepEqual(calls.gatewayPaths, ["/pro/v1/scripts"]);
+        assert.equal(calls.gatewayHeaders[0]["X-Tenant-Id"], "tenant-uuid");
+    });
+
+    test("falls back to the Gateway's /proclassic mirror when a Classic GET is rejected", async () => {
+        // Classic answers a missing privilege with 401 (pre-auth HTML page), so: 401, re-mint, 401, Gateway.
+        const { c, calls } = makeClient([httpError(401), httpError(401)]);
+        const res = await c.restGet("/JSSResource/ldapservers", { headers: { Accept: "application/json" } });
+        assert.equal(res.data, "gateway");
+        assert.deepEqual(calls.gatewayPaths, ["/proclassic/ldapservers"]);
+        assert.deepEqual(calls.gatewayHeaders[0], { Accept: "application/json", "X-Tenant-Id": "tenant-uuid" });
     });
 
     test("re-mints the tenant token once on 401 before falling back", async () => {
@@ -118,7 +132,8 @@ describe("lapsGet credential routing", () => {
         const { c, calls } = makeClient([]);
         withLaps(c, httpError(401));
         assert.equal((await c.lapsGet("/api/v2/local-admin-password/m/accounts")).data, "gateway");
-        assert.deepEqual(calls.gatewayPaths, ["/pro/v2/tenant/tenant-uuid/local-admin-password/m/accounts"]);
+        assert.deepEqual(calls.gatewayPaths, ["/pro/v2/local-admin-password/m/accounts"]);
+        assert.equal(calls.gatewayHeaders[0]["X-Tenant-Id"], "tenant-uuid");
     });
 
     test("does NOT fall back on a 404 (no LAPS on that Mac)", async () => {
@@ -131,5 +146,72 @@ describe("lapsGet credential routing", () => {
     test("errors clearly when neither LAPS credential is configured", async () => {
         const { c } = makeClient([], { gateway: false });
         await assert.rejects(() => c.lapsGet("/api/v2/local-admin-password/m/accounts"), /JAMF_LAPS_CLIENT_ID/);
+    });
+});
+
+describe("Platform API host and scope headers", () => {
+    function fresh(env: Record<string, string | undefined>) {
+        const saved: Record<string, string | undefined> = {};
+        for (const [k, v] of Object.entries(env)) { saved[k] = process.env[k]; if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+        try { return new JamfClient() as any; } finally {
+            for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+        }
+    }
+
+    test("uses the GA host and derives the token URL from it", () => {
+        const c = fresh({ JAMF_PLATFORM_REGION: undefined, JAMF_PLATFORM_URL: undefined });
+        assert.equal(c.platformClient.defaults.baseURL, "https://us.api.jamfcloud.com");
+        assert.equal(c.envPlatformClient.defaults.baseURL, "https://us.api.jamfcloud.com");
+        assert.equal(c.platformTokenUrl, "https://us.api.jamfcloud.com/auth/token");
+    });
+
+    test("honours JAMF_PLATFORM_REGION", () => {
+        const c = fresh({ JAMF_PLATFORM_REGION: "eu", JAMF_PLATFORM_URL: undefined });
+        assert.equal(c.platformClient.defaults.baseURL, "https://eu.api.jamfcloud.com");
+        assert.equal(c.platformTokenUrl, "https://eu.api.jamfcloud.com/auth/token");
+    });
+
+    test("ignores a JAMF_PLATFORM_URL that points at the retired apigw host", () => {
+        const c = fresh({ JAMF_PLATFORM_REGION: undefined, JAMF_PLATFORM_URL: "https://us.apigw.jamf.com/auth/token" });
+        assert.equal(c.platformTokenUrl, "https://us.api.jamfcloud.com/auth/token");
+    });
+
+    test("still honours any other JAMF_PLATFORM_URL override", () => {
+        const c = fresh({ JAMF_PLATFORM_URL: "https://example.invalid/auth/token" });
+        assert.equal(c.platformTokenUrl, "https://example.invalid/auth/token");
+    });
+
+    test("tenant-only Gateway operations send X-Tenant-Id with no tenant in the path", async () => {
+        const { c } = makeClient([]);
+        const seen: any[] = [];
+        c.platformClient = { get: async (p: string, cfg: any) => { seen.push([p, cfg.headers]); return { data: { results: [], totalCount: 0 } }; } };
+        await c.getFilevaultStatusBulk(0, 200);
+        assert.deepEqual(seen, [["/pro/v4/computers-inventory/filevault", { "X-Tenant-Id": "tenant-uuid" }]]);
+    });
+
+    test("Blueprints use the environment-scoped client with X-Environment-Id", async () => {
+        const c = fresh({
+            JAMF_PLATFORM_ENV_CLIENT_ID: "env-id",
+            JAMF_PLATFORM_ENV_CLIENT_SECRET: "env-secret",
+        });
+        c.logger = { service: "jamf-api", info() {}, warn() {}, error() {}, debug() {} };
+        c.mintPlatformToken = async () => ({ token: "env-token", expiresAt: Date.now() + 60_000 });
+        const seen: string[] = [];
+        process.env.JAMF_PLATFORM_ENVIRONMENT_ID = "env-uuid";
+        try {
+            c.envPlatformClient.get = async (p: string) => { seen.push(p); return { status: 200, data: { results: [], totalCount: 0 } }; };
+            await c.getBlueprintComponents();
+            await c.getBlueprints();
+        } finally {
+            delete process.env.JAMF_PLATFORM_ENVIRONMENT_ID;
+        }
+        assert.deepEqual(seen, ["/blueprints/v1/blueprint-components", "/blueprints/v1/blueprints"]);
+        assert.equal(c.envPlatformClient.defaults.headers.common["X-Environment-Id"], "env-uuid");
+        assert.equal(c.envPlatformClient.defaults.headers.common["Authorization"], "Bearer env-token");
+    });
+
+    test("Blueprints error clearly when the environment-scoped credential is missing", async () => {
+        const c = fresh({ JAMF_PLATFORM_ENV_CLIENT_ID: undefined, JAMF_PLATFORM_ENV_CLIENT_SECRET: undefined, JAMF_PLATFORM_ENVIRONMENT_ID: undefined });
+        await assert.rejects(() => c.getBlueprints(), /JAMF_PLATFORM_ENV_CLIENT_ID/);
     });
 });
