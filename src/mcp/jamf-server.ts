@@ -3493,6 +3493,100 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
         );
     }
 
+    // ── 50. jamf_request_computer_log ────────────────────────────────────────
+    if (hasRole(roles, JAMF_WRITE)) {
+        server.registerTool(
+            "jamf_request_computer_log",
+            {
+                description:
+                    "Queue a collection of /var/log/jamf.log (last 300 lines) plus the Mac's running jamf processes. " +
+                    "There's no API for pulling a file off a Mac, so this goes through inventory: it adds the Mac to " +
+                    "the scope of policy \"UTIL - Collect jamf.log\" and flushes that policy's logs. At its next " +
+                    "check-in (usually about 15 minutes) the Mac writes the snapshot and runs recon, and the EA " +
+                    "\"Collected jamf.log\" reports it. Read it with jamf_get_computer_log. Also drops computers that " +
+                    "already ran it from the policy's scope. If the Mac's jamf agent is hung, it won't run at all; " +
+                    "jamf_get_computer_log will keep showing `pending` while lastContactTime stops moving.",
+                inputSchema: {
+                    computer: z.string().describe("Computer name or serial number"),
+                    response_format: ResponseFormatSchema,
+                },
+                annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: false },
+            },
+            async ({ computer, response_format = "markdown" }) => {
+                try {
+                    assertRole(roles, JAMF_WRITE);
+                    const data = await client.requestComputerLog(computer);
+                    const text = toText(data, response_format, () => {
+                        const pruned = data.prunedComputers.length
+                            ? `\n- Removed from scope (already collected): ${data.prunedComputers.join(", ")}`
+                            : "";
+                        return `## jamf.log requested: ${data.computerName}\n\n` +
+                            `- Policy: **${data.policyName}** (ID ${data.policyId}), logs flushed\n` +
+                            `- Requested: ${data.requestedAt}\n` +
+                            `- Last check-in: ${data.lastContactTime ?? "unknown"}\n` +
+                            `- Requests pending on the policy: ${data.pendingComputers}${pruned}\n\n` +
+                            `Runs at the Mac's next check-in. Read it with jamf_get_computer_log.`;
+                    });
+                    return { content: [{ type: "text", text }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
+    // ── 51. jamf_get_computer_log ────────────────────────────────────────────
+    if (hasRole(roles, JAMF_READ)) {
+        server.registerTool(
+            "jamf_get_computer_log",
+            {
+                description:
+                    "Read the jamf.log snapshot collected by jamf_request_computer_log from the Mac's inventory " +
+                    "(EA \"Collected jamf.log\"). Status: `pending` (queued, hasn't run yet; compare lastContactTime), " +
+                    "`failed` (the collection policy failed), `collected` (snapshot below; check collectedAt), or " +
+                    "`none` (nothing collected in the last 24 hours). The snapshot starts with running jamf processes; " +
+                    "a `jamf policy` that isn't marked [this run] and has a long elapsed time is a hung run, the usual " +
+                    "reason Self Service spins without logging anything.",
+                inputSchema: {
+                    computer: z.string().describe("Computer name or serial number"),
+                    maxLines: z.number().int().min(1).max(2000).optional().describe("Return only the last N lines of the snapshot (default: all)"),
+                    response_format: ResponseFormatSchema,
+                },
+                annotations: { readOnlyHint: true, openWorldHint: true },
+            },
+            async ({ computer, maxLines, response_format = "markdown" }) => {
+                try {
+                    const data = await client.getComputerLog(computer);
+                    if (data.snapshot && maxLines) {
+                        data.snapshot.text = data.snapshot.text.split("\n").slice(-maxLines).join("\n");
+                    }
+                    const text = toText(data, response_format, () => {
+                        const head = `## jamf.log: ${data.computerName} (${data.status})\n\n` +
+                            `- Last check-in: ${data.lastContactTime ?? "unknown"}; last inventory: ${data.reportDate ?? "unknown"}\n` +
+                            `- Collection policy last run: ${data.lastRun ? `${data.lastRun.status} at ${data.lastRun.dateCompletedUtc}` : "never (or flushed)"}\n`;
+                        if (!data.eaFound) {
+                            return head + `\nEA "Collected jamf.log" isn't on this computer's record. Check that it exists and is enabled.`;
+                        }
+                        if (!data.snapshot) {
+                            const hint = data.status === "pending"
+                                ? "Waiting for the Mac's next check-in."
+                                : data.status === "failed"
+                                    ? "The collection policy failed on this Mac. Check jamf_get_computer_policy_logs, or request again."
+                                    : "Nothing collected in the last 24 hours. Run jamf_request_computer_log first.";
+                            return head + `\n${hint}`;
+                        }
+                        const note = data.status === "pending"
+                            ? `\n_A newer request is still pending; this snapshot is from ${data.snapshot.collectedAt}._\n`
+                            : "";
+                        return head + `- Collected: ${data.snapshot.collectedAt ?? "unknown"}\n${note}\n\`\`\`\n${data.snapshot.text}\n\`\`\``;
+                    });
+                    return { content: [{ type: "text", text }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
     return server;
 }
 

@@ -169,6 +169,32 @@ function toGatewayPath(directPath: string): string {
     throw new Error(`toGatewayPath: cannot map "${directPath}" to the Jamf Platform API`);
 }
 
+// jamf.log collection relay. Jamf has no API for pulling a file off a Mac or for
+// reading a policy's script output (checked against the Jamf Pro and Classic API
+// references, 2026-12-18), so the log comes back through inventory: policy
+// "UTIL - Collect jamf.log" runs DesktopManagement's scripts/collect-jamf-log.sh at
+// check-in, the policy's Update Inventory step runs recon, and the EA "Collected
+// jamf.log" (scripts/ea-collected-jamf-log.sh) reports the snapshot. Names are
+// overridable in case a tenant names them differently.
+const COLLECT_LOG_POLICY = process.env.JAMF_COLLECT_LOG_POLICY || 'UTIL - Collect jamf.log';
+const COLLECT_LOG_EA = process.env.JAMF_COLLECT_LOG_EA || 'Collected jamf.log';
+
+/**
+ * Parses the "Collected jamf.log" EA value. The device script's first line is
+ * `collected=<UTC ISO 8601> lines=<n>`; the EA escapes <, > and & so a log line
+ * can't close its <result> tag, so undo that here (&amp; last, so "&amp;lt;"
+ * stays a literal "&lt;").
+ */
+export function parseCollectedJamfLog(raw: string | null | undefined): { collectedAt: string | null; lines: number | null; text: string } | null {
+    if (!raw || !raw.trim()) return null;
+    const text = raw.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
+    const header = /^collected=(\S+)\s+lines=(\d+)/.exec(text);
+    return {
+        collectedAt: header ? header[1] : null,
+        lines: header ? Number(header[2]) : null,
+        text,
+    };
+}
 export class JamfClient {
     private client: AxiosInstance;
     // Platform API clients (see platformApiBaseUrl, above), each authenticated
@@ -2493,6 +2519,129 @@ export class JamfClient {
         return result;
     }
 
+    /**
+     * Queues a jamf.log collection on one Mac (see COLLECT_LOG_POLICY above). Adds the
+     * Mac to the policy's direct computer scope, drops computers that have already
+     * run it (any log entry for the policy means their snapshot is in), and flushes
+     * the policy's logs so a Mac that ran it before runs it again. The flush is
+     * policy-wide, but after pruning, the scope holds only pending requests, so it
+     * doesn't re-collect anywhere else. The Mac picks it up at its next check-in.
+     */
+    public async requestComputerLog(nameOrSerial: string) {
+        await this.ensureAuthenticated();
+        const computerId = await this.resolveComputerId(nameOrSerial);
+        const { id: policyId, name: policyName } = await this.resolvePolicyId(COLLECT_LOG_POLICY);
+        this.logger.info('Requesting jamf.log collection', { nameOrSerial, computerId, policyId });
+        try {
+            const policy = await this.getPolicyDetail(policyId);
+            const scope = policy.scope ?? {};
+            if (scope.all_computers) {
+                throw new Error(`Policy "${policyName}" (ID ${policyId}) is scoped to All Computers. Flushing it would re-collect on the whole fleet; fix its scope first.`);
+            }
+            if ((scope.computer_groups ?? []).length > 0) {
+                throw new Error(`Policy "${policyName}" (ID ${policyId}) has computer groups in scope. This tool only manages direct computer scope; remove the groups first.`);
+            }
+
+            const kept: { id: string }[] = [];
+            const pruned: string[] = [];
+            for (const c of scope.computers ?? []) {
+                const id = String(c.id);
+                if (id === computerId) continue;
+                const history = await this.fetchPolicyLogsForComputerId(id, { policyId, limit: 1 });
+                if (history.logs.length > 0) pruned.push(c.name ?? id);
+                else kept.push({ id });
+            }
+            kept.push({ id: computerId });
+
+            const xml = buildXmlDocument('policy', { scope: { all_computers: false, computers: kept } });
+            const apiStart = Date.now();
+            const response = await this.client.put(`/JSSResource/policies/id/${policyId}`, xml, {
+                headers: { 'Content-Type': 'application/xml', Accept: 'application/json' },
+            });
+            logApiCall(this.logger, 'PUT', `/JSSResource/policies/id/${policyId} (scope)`, response.status, Date.now() - apiStart);
+
+            // Classic PUTs can return 201 and not stick (see updatePolicyScope), so check.
+            const after = await this.getPolicyDetail(policyId);
+            const inScope = (after.scope?.computers ?? []).some((c: any) => String(c.id) === computerId);
+            if (!inScope) {
+                throw new Error(`Jamf accepted the scope change on policy ${policyId} but the computer isn't in scope on re-read. Retry, or add it in the console.`);
+            }
+
+            await this.flushPolicyLogs(policyId);
+
+            const general = (await this.restGet(`/api/v3/computers-inventory-detail/${computerId}`)).data.general ?? {};
+
+            return {
+                computerId,
+                computerName: general.name ?? nameOrSerial,
+                lastContactTime: general.lastContactTime ?? null,
+                policyId,
+                policyName,
+                requestedAt: new Date().toISOString(),
+                pendingComputers: kept.length,
+                prunedComputers: pruned,
+            };
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response?.status === 403) {
+                throw new Error(`Permission denied (403). The API client may be missing 'Update Policies' or 'Flush Policy Logs' permissions in JAMF Pro.`);
+            }
+            this.logger.error('Error requesting jamf.log collection', { nameOrSerial, error: (error as Error).message });
+            logApiCall(this.logger, 'PUT', `/JSSResource/policies/id/${policyId}`, undefined, undefined, error as Error);
+            throw error;
+        }
+    }
+
+    /**
+     * Reads the jamf.log snapshot back from inventory and says where the request
+     * stands: `pending` (in scope, hasn't run yet), `failed` (the policy's last run
+     * failed), `collected` (snapshot present), or `none` (nothing in the last 24h).
+     * A snapshot can be present while a newer request is still pending; the
+     * snapshot's own `collectedAt` says which run it came from.
+     */
+    public async getComputerLog(nameOrSerial: string) {
+        await this.ensureAuthenticated();
+        const computerId = await this.resolveComputerId(nameOrSerial);
+        const { id: policyId, name: policyName } = await this.resolvePolicyId(COLLECT_LOG_POLICY);
+        this.logger.info('Reading collected jamf.log', { nameOrSerial, computerId });
+        try {
+            const apiStart = Date.now();
+            const detail = (await this.restGet(`/api/v3/computers-inventory-detail/${computerId}`)).data;
+            logApiCall(this.logger, 'GET', `/api/v3/computers-inventory-detail/${computerId}`, 200, Date.now() - apiStart);
+
+            // EAs live at the document root or under general, depending on their
+            // inventoryDisplayType (MCP_TOOL_GAPS.md #30), so look in both.
+            const eas: any[] = [...(detail.extensionAttributes ?? []), ...(detail.general?.extensionAttributes ?? [])];
+            const ea = eas.find((e) => e.name === COLLECT_LOG_EA);
+            const snapshot = parseCollectedJamfLog(ea?.values?.[0]);
+
+            const policy = await this.getPolicyDetail(policyId);
+            const inScope = (policy.scope?.computers ?? []).some((c: any) => String(c.id) === computerId);
+            const lastRun = (await this.fetchPolicyLogsForComputerId(computerId, { policyId, limit: 1 })).logs[0] ?? null;
+
+            let status: 'pending' | 'failed' | 'collected' | 'none';
+            if (inScope && !lastRun) status = 'pending';
+            else if (lastRun && String(lastRun.status).toLowerCase() === 'failed') status = 'failed';
+            else if (snapshot) status = 'collected';
+            else status = 'none';
+
+            return {
+                computerId,
+                computerName: detail.general?.name ?? nameOrSerial,
+                lastContactTime: detail.general?.lastContactTime ?? null,
+                reportDate: detail.general?.reportDate ?? null,
+                policyId,
+                policyName,
+                status,
+                eaFound: Boolean(ea),
+                lastRun: lastRun ? { status: lastRun.status, dateCompletedUtc: lastRun.date_completed_utc ?? null } : null,
+                snapshot,
+            };
+        } catch (error) {
+            this.logger.error('Error reading collected jamf.log', { nameOrSerial, error: (error as Error).message });
+            logApiCall(this.logger, 'GET', `/api/v3/computers-inventory-detail/${computerId}`, undefined, undefined, error as Error);
+            throw error;
+        }
+    }
     /**
      * Get fleet-wide rollout status for a single policy: resolves its scope (direct computers plus
      * computer groups, minus exclusions), then checks each scoped computer's policy history for its
