@@ -81,6 +81,23 @@ function notFound(label: string): { content: [{ type: "text"; text: string }]; i
     };
 }
 
+// Pulls the identifying/dependency keywords out of a PPD so a Jamf printer object can
+// be checked against the driver actually installed, without returning megabytes of PPD.
+const PPD_SUMMARY_KEYWORDS = [
+    "FileVersion", "ModelName", "NickName", "Manufacturer", "PCFileName", "1284DeviceID",
+    "cupsFilter", "cupsFilter2", "APPrinterIconPath", "APPrinterUtilityPath", "APDialogExtension",
+    "cupsSNMPSupplies",
+];
+function summarizePpd(ppd: string): { bytes: number; keywords: Record<string, string[]> } {
+    const keywords: Record<string, string[]> = {};
+    for (const line of ppd.split(/\r?\n/)) {
+        const m = line.match(/^\*([A-Za-z0-9]+):\s*(.*)$/);
+        if (!m || !PPD_SUMMARY_KEYWORDS.includes(m[1])) continue;
+        (keywords[m[1]] ??= []).push(m[2].replace(/^"|"$/g, ""));
+    }
+    return { bytes: Buffer.byteLength(ppd), keywords };
+}
+
 function errorResult(err: unknown): { content: [{ type: "text"; text: string }]; isError: true } {
     const msg = err instanceof Error ? err.message : String(err);
     return {
@@ -2478,6 +2495,89 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                             ? `## Icon uploaded for **${result.policyName}** (ID: ${result.policyId})\n- Icon: ${result.iconFilename ?? "set"} (ID ${result.iconId})${result.retried ? "\n- Note: first upload attempt silently didn't stick; a retry succeeded." : ""}`
                             : `## ⚠️ Icon upload for **${result.policyName}** (ID: ${result.policyId}) did not stick\nBoth the initial attempt and one retry returned success but a follow-up read shows no icon set. Re-check with jamf_get_policy, and consider retrying this call again.`
                     );
+                    return { content: [{ type: "text", text }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
+    // ── 29b. jamf_list_printers ──────────────────────────────────────────────
+    if (hasRole(roles, JAMF_READ)) {
+        server.registerTool(
+            "jamf_list_printers",
+            {
+                description:
+                    "List printer objects defined in JAMF Pro (Settings > Computer Management > Printers) — the " +
+                    "queues a policy's Printers payload maps on Macs. Optionally filter by name (case-insensitive " +
+                    "substring). Use jamf_get_printer for a printer's URI, model and PPD.",
+                inputSchema: {
+                    name: z.string().optional().describe("Optional name filter (case-insensitive substring match)"),
+                    response_format: ResponseFormatSchema,
+                },
+                annotations: { readOnlyHint: true, openWorldHint: true },
+            },
+            async ({ name, response_format = "markdown" }) => {
+                try {
+                    const data = await client.getPrinters(name);
+                    const printers: any[] = data.results ?? [];
+                    const text = toText(data, response_format, () => {
+                        if (printers.length === 0) return name ? `No printers found matching "${name}".` : "No printers found.";
+                        const rows = printers.map((p: any) => `- **${p.name}** (ID: ${p.id})`).join("\n");
+                        return `## Printers (${printers.length})\n\n${rows}`;
+                    });
+                    return { content: [{ type: "text", text }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
+    // ── 29c. jamf_get_printer ────────────────────────────────────────────────
+    if (hasRole(roles, JAMF_READ)) {
+        server.registerTool(
+            "jamf_get_printer",
+            {
+                description:
+                    "Get a JAMF Pro printer object by name or numeric ID: CUPS name, device URI, model, the PPD " +
+                    "path it installs to, and a summary of the PPD it pushes (driver version, model, the vendor " +
+                    "filter/icon/utility paths the PPD expects to already be on the Mac). A Jamf printer object " +
+                    "installs only the PPD, never the driver, so those paths must come from a separate driver " +
+                    "package. Set includePpd to get the full PPD text (can be several MB).",
+                inputSchema: {
+                    printer: z.string().describe("Printer name or numeric ID — use jamf_list_printers to find one"),
+                    includePpd: z.boolean().default(false).describe("Include the full PPD text (ppd_contents). Default false."),
+                    response_format: ResponseFormatSchema,
+                },
+                annotations: { readOnlyHint: true, openWorldHint: true },
+            },
+            async ({ printer, includePpd = false, response_format = "markdown" }) => {
+                try {
+                    const data: any = await client.getPrinter(printer);
+                    const ppd: string = data.ppd_contents ?? "";
+                    const ppdSummary = summarizePpd(ppd);
+                    const { ppd_contents, ...rest } = data;
+                    const out = includePpd ? { ...data, ppdSummary } : { ...rest, ppdSummary };
+                    const text = toText(out, response_format, () => {
+                        const lines = [
+                            `## ${data.name ?? `Printer ${printer}`}`,
+                            `- **ID:** ${data.id ?? "—"}`,
+                            `- **CUPS name:** ${data.CUPS_name || "—"}`,
+                            `- **URI:** ${data.uri || "—"}`,
+                            `- **Model:** ${data.model || "—"}`,
+                            `- **Category:** ${data.category || "—"}`,
+                            `- **Location:** ${data.location || "—"}`,
+                            `- **Use generic PPD:** ${data.use_generic ? "Yes" : "No"}`,
+                            `- **Make default:** ${data.make_default ? "Yes" : "No"}`,
+                            `- **PPD path:** ${data.ppd_path || "—"}`,
+                            `\n### PPD (${ppdSummary.bytes.toLocaleString()} bytes)`,
+                            ...Object.entries(ppdSummary.keywords).map(([k, v]) => `- **${k}:** ${(v as string[]).join("; ")}`),
+                            includePpd ? `\n### PPD contents\n\`\`\`\n${ppd}\n\`\`\`` : "",
+                        ];
+                        return lines.filter(Boolean).join("\n");
+                    });
                     return { content: [{ type: "text", text }] };
                 } catch (err) {
                     return errorResult(err);

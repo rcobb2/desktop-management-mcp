@@ -3425,6 +3425,62 @@ export class JamfClient {
         }
     }
 
+    // ── Printers ──────────────────────────────────────────────────────────────
+    // Classic API only (no v1+ printer endpoint). Routed through restGet(): this tenant's
+    // JAMF_CLIENT_* role lacks Read Printers (Classic answers with the pre-auth 401 HTML
+    // page, confirmed live 2026-12-18), so these fall back to the Platform API's
+    // /proclassic/printers mirror, which returns 200. A printer record carries the full
+    // PPD it pushes (ppd_contents, ~3 MB for an Epson large-format driver), so callers
+    // should summarise it rather than return it by default.
+    public async getPrinters(name?: string) {
+        await this.ensureAuthenticated();
+        this.logger.info('Fetching printers', { name });
+        try {
+            const apiStart = Date.now();
+            const response = await this.restGet('/JSSResource/printers', {
+                headers: { Accept: 'application/json' }
+            });
+            logApiCall(this.logger, 'GET', '/JSSResource/printers', response.status, Date.now() - apiStart);
+            let results: any[] = response.data.printers ?? [];
+            if (name) {
+                const lower = name.toLowerCase();
+                results = results.filter((p) => p.name?.toLowerCase().includes(lower));
+            }
+            return { totalCount: results.length, results };
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response?.status === 403) {
+                throw new Error(`Permission denied (403). The API client may be missing 'Read Printers' permissions in JAMF Pro.`);
+            }
+            this.logger.error('Error fetching printers', { error: (error as Error).message });
+            logApiCall(this.logger, 'GET', '/JSSResource/printers', undefined, undefined, error as Error);
+            throw error;
+        }
+    }
+
+    public async getPrinter(nameOrId: string) {
+        await this.ensureAuthenticated();
+        const path = /^\d+$/.test(nameOrId)
+            ? `/JSSResource/printers/id/${nameOrId}`
+            : `/JSSResource/printers/name/${encodeURIComponent(nameOrId)}`;
+        this.logger.info('Fetching printer', { printer: nameOrId });
+        try {
+            const apiStart = Date.now();
+            const response = await this.restGet(path, { headers: { Accept: 'application/json' } });
+            logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
+            return response.data.printer ?? response.data;
+        } catch (error) {
+            if (axios.isAxiosError(error) && error.response?.status === 404) {
+                throw new Error(`Printer not found: "${nameOrId}"`);
+            }
+            if (axios.isAxiosError(error) && error.response?.status === 403) {
+                throw new Error(`Permission denied (403). The API client may be missing 'Read Printers' permissions in JAMF Pro.`);
+            }
+            this.logger.error('Error fetching printer', { printer: nameOrId, error: (error as Error).message });
+            logApiCall(this.logger, 'GET', path, undefined, undefined, error as Error);
+            throw error;
+        }
+    }
+
     // ── LDAP directory search/import ──────────────────────────────────────────
     // All Classic API — confirmed against developer.jamf.com there is no modern
     // (v1/v2) equivalent for LDAP server search. Routed through restGet(): this

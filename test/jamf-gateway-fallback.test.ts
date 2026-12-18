@@ -83,6 +83,14 @@ describe("restGet credential routing", () => {
         assert.deepEqual(calls.gatewayHeaders[0], { Accept: "application/json", "X-Tenant-Id": "tenant-uuid" });
     });
 
+    test("printer reads fall back to /proclassic/printers by id and by name", async () => {
+        // JAMF_CLIENT_* lacks Read Printers: Classic answers 401 (pre-auth HTML page), confirmed 2026-12-18.
+        const { c, calls } = makeClient([httpError(401), httpError(401), httpError(401), httpError(401)]);
+        await c.getPrinter("1830");
+        await c.getPrinter("Ryan-101-Poster");
+        assert.deepEqual(calls.gatewayPaths, ["/proclassic/printers/id/1830", "/proclassic/printers/name/Ryan-101-Poster"]);
+    });
+
     test("re-mints the tenant token once on 401 before falling back", async () => {
         const { c, calls } = makeClient([httpError(401), "direct"]);
         assert.equal((await c.restGet("/api/v1/scripts")).data, "direct");
