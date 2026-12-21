@@ -3363,10 +3363,8 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
                 description:
                     "List Blueprints — Jamf Pro's declarative-device-management workflows (name, deployment " +
                     "state, last deployment result). Optional `search` matches against name/description " +
-                    "server-side. Read-only; write tools (create/update/deploy/undeploy/delete) are not exposed " +
-                    "here since deploying or undeploying a blueprint changes real devices' management state " +
-                    "fleet-wide — that needs a deliberate human decision, not implicit exposure via a read tool. " +
-                    "Confirmed live 2026-12-17 (7 real blueprints returned). Requires the environment-scoped " +
+                    "server-side. Change blueprints with jamf_upsert_blueprint / jamf_deploy_blueprint / " +
+                    "jamf_undeploy_blueprint / jamf_delete_blueprint. Confirmed live 2026-12-17 (7 real blueprints returned). Requires the environment-scoped " +
                     "Platform API credential (JAMF_PLATFORM_ENV_* + JAMF_PLATFORM_ENVIRONMENT_ID; see src/jamf/jamf-api.ts).",
                 inputSchema: {
                     search: z.string().optional().describe("Search against blueprint name/description"),
@@ -3587,6 +3585,131 @@ function createJamfMcpServer(roles: string[], caller: string): McpServer {
             }
         );
     }
+    // ── 52. jamf_list_device_groups ──────────────────────────────────────────
+    if (hasRole(roles, JAMF_READ)) {
+        server.registerTool(
+            "jamf_list_device_groups",
+            {
+                description:
+                    "List Jamf Platform device groups — the IDs blueprints are scoped by (one per Jamf Pro " +
+                    "smart/static group) — with member counts. `search` filters by name substring. " +
+                    "Requires JAMF_PLATFORM_ENV_* env vars.",
+                inputSchema: {
+                    search: z.string().optional().describe("Case-insensitive name substring"),
+                    response_format: ResponseFormatSchema,
+                },
+                annotations: { readOnlyHint: true, openWorldHint: true },
+            },
+            async ({ search, response_format = "markdown" }) => {
+                try {
+                    const groups = await client.getDeviceGroups(search);
+                    const text = toText(groups, response_format, () => {
+                        if (groups.length === 0) return "No device groups found.";
+                        const rows = groups
+                            .map((g: any) => `- **${g.name}** (\`${g.id}\`) — ${g.memberCount ?? "?"} members`)
+                            .join("\n");
+                        return `## Device Groups (${groups.length})\n\n${rows}`;
+                    });
+                    return { content: [{ type: "text", text }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
+    // ── 53. jamf_upsert_blueprint ────────────────────────────────────────────
+    if (hasRole(roles, JAMF_WRITE)) {
+        server.registerTool(
+            "jamf_upsert_blueprint",
+            {
+                description:
+                    "Create a Blueprint, or update the one with this exact name. On update only the fields you " +
+                    "pass change; `steps` replaces all steps. Run with dryRun: true first — it returns the " +
+                    "before/after of every field that would change and writes nothing. Never deploys: a change to " +
+                    "a deployed blueprint leaves it OUT_OF_DATE until jamf_deploy_blueprint. Steps are " +
+                    "[{name, components: [{identifier, configuration}]}], the same shape jamf_get_blueprint " +
+                    "returns in JSON; for a legacy configuration-profile payload use identifier " +
+                    "\"com.jamf.ddm-configuration-profile\" with configuration {payloadContent: [{payloadType, ...keys}]}. " +
+                    "After a real write, save the jamf_get_blueprint JSON to the DesktopManagement repo " +
+                    "(context/blueprints/) — that's the change history.",
+                inputSchema: {
+                    name: z.string().describe("Blueprint name — the upsert key"),
+                    description: z.string().optional(),
+                    deviceGroups: z.array(z.string()).optional()
+                        .describe("Device group Platform IDs or exact names (jamf_list_device_groups). Required on create."),
+                    steps: z.array(z.record(z.string(), z.any())).optional().describe("Full list of steps. Required on create."),
+                    dryRun: z.boolean().default(false).describe("Show the changes without writing (default false)"),
+                },
+                annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: true },
+            },
+            async ({ name, description, deviceGroups, steps, dryRun = false }) => {
+                try {
+                    if (!dryRun) assertRole(roles, JAMF_WRITE);
+                    const result = await client.upsertBlueprint({ name, description, deviceGroups, steps, dryRun });
+                    return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
+    // ── 54–55. jamf_deploy_blueprint / jamf_undeploy_blueprint ──────────────
+    if (hasRole(roles, JAMF_WRITE)) {
+        for (const deploy of [true, false]) {
+            server.registerTool(
+                deploy ? "jamf_deploy_blueprint" : "jamf_undeploy_blueprint",
+                {
+                    description: deploy
+                        ? "Deploy a Blueprint (or redeploy an OUT_OF_DATE one) to every Mac in its device groups. " +
+                          "Changes real devices' settings — check scope and content with jamf_get_blueprint first. " +
+                          "Returns the deployment state and succeeded/failed/pending report."
+                        : "Undeploy a Blueprint: its settings are removed from every Mac in its device groups. " +
+                          "The blueprint itself is kept and can be redeployed.",
+                    inputSchema: {
+                        blueprint: z.string().describe("Blueprint ID or exact name"),
+                    },
+                    annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: true },
+                },
+                async ({ blueprint }) => {
+                    try {
+                        assertRole(roles, JAMF_WRITE);
+                        const result = await client.setBlueprintDeployed(blueprint, deploy);
+                        return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
+                    } catch (err) {
+                        return errorResult(err);
+                    }
+                }
+            );
+        }
+    }
+
+    // ── 56. jamf_delete_blueprint ────────────────────────────────────────────
+    if (hasRole(roles, JAMF_WRITE)) {
+        server.registerTool(
+            "jamf_delete_blueprint",
+            {
+                description:
+                    "Permanently delete a Blueprint. Refuses unless it is NOT_DEPLOYED — run " +
+                    "jamf_undeploy_blueprint first. Save its jamf_get_blueprint JSON beforehand if you may want it back.",
+                inputSchema: {
+                    blueprint: z.string().describe("Blueprint ID or exact name"),
+                },
+                annotations: { readOnlyHint: false, openWorldHint: true, destructiveHint: true },
+            },
+            async ({ blueprint }) => {
+                try {
+                    assertRole(roles, JAMF_WRITE);
+                    const result = await client.deleteBlueprint(blueprint);
+                    return { content: [{ type: "text", text: `Deleted blueprint **${result.name}** (\`${result.id}\`).` }] };
+                } catch (err) {
+                    return errorResult(err);
+                }
+            }
+        );
+    }
+
     return server;
 }
 

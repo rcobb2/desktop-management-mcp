@@ -4489,6 +4489,185 @@ export class JamfClient {
         }
     }
 
+    // ─── Blueprint writes (added 2026-12-21) ─────────────────────────────────
+    // Blueprints moved from Terraform to these tools. Shapes confirmed live in Sandbox
+    // 2026-12-21 with a throwaway blueprint: POST /blueprints (201, needs >=1 device
+    // group, and a legacy-payload component needs configuration.payloadDisplayName),
+    // PATCH /blueprints/{id} as application/merge-patch+json (204; `steps` is replaced
+    // wholesale), POST /{id}/deploy and /{id}/undeploy (202, state settles in seconds),
+    // DELETE /{id} (204). The blueprint credential needs Blueprints Create/Update/
+    // Delete/Deploy and Device groups Read for these.
+
+    // GET /device-groups/v1/device-groups — the Platform IDs blueprints are scoped by
+    // (one per Jamf Pro smart/static group), with member counts. Pages through all.
+    public async getDeviceGroups(search?: string) {
+        await this.ensureEnvPlatformAuthenticated();
+        const all: any[] = [];
+        for (let page = 0; ; page++) {
+            const path = '/device-groups/v1/device-groups';
+            const apiStart = Date.now();
+            try {
+                const response = await this.envPlatformClient.get(path, { params: { page, 'page-size': 200 } });
+                logApiCall(this.logger, 'GET', path, response.status, Date.now() - apiStart);
+                const results: any[] = response.data.results ?? [];
+                all.push(...results);
+                if (results.length < 200 || all.length >= (response.data.totalCount ?? 0)) break;
+            } catch (error) {
+                logApiCall(this.logger, 'GET', path, undefined, undefined, error as Error);
+                throw error;
+            }
+        }
+        const needle = search?.toLowerCase();
+        return needle ? all.filter(g => String(g.name ?? '').toLowerCase().includes(needle)) : all;
+    }
+
+    // Device groups may be given as Platform UUIDs or exact (case-insensitive) names.
+    private async resolveDeviceGroupIds(groups: string[]): Promise<string[]> {
+        const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+        if (groups.every(g => uuid.test(g))) return groups;
+        const known = await this.getDeviceGroups();
+        return groups.map(g => {
+            if (uuid.test(g)) return g;
+            const matches = known.filter(k => String(k.name ?? '').toLowerCase() === g.toLowerCase());
+            if (matches.length !== 1) {
+                throw new Error(`Device group "${g}" ${matches.length ? 'is ambiguous' : 'not found'} — use jamf_list_device_groups`);
+            }
+            return matches[0].id;
+        });
+    }
+
+    // Blueprint by UUID or exact (case-insensitive) name; null if none.
+    public async resolveBlueprint(idOrName: string): Promise<any | null> {
+        const byId = /^[0-9a-f-]{36}$/i.test(idOrName) ? await this.getBlueprintDetail(idOrName) : null;
+        if (byId) return byId;
+        const { results } = await this.getBlueprints({ search: idOrName, pageSize: 200 });
+        const matches = results.filter((b: any) => String(b.name ?? '').toLowerCase() === idOrName.toLowerCase());
+        if (matches.length > 1) throw new Error(`More than one blueprint is named "${idOrName}" — pass its ID`);
+        return matches.length ? this.getBlueprintDetail(matches[0].id) : null;
+    }
+
+    // A legacy-payload component is rejected without configuration.payloadDisplayName;
+    // default it to the blueprint name, as the Jamf console does.
+    private withPayloadDisplayNames(steps: any[], blueprintName: string): any[] {
+        return steps.map(step => ({
+            ...step,
+            components: (step.components ?? []).map((c: any) =>
+                c.identifier === 'com.jamf.ddm-configuration-profile' && c.configuration && !c.configuration.payloadDisplayName
+                    ? { ...c, configuration: { ...c.configuration, payloadDisplayName: blueprintName } }
+                    : c),
+        }));
+    }
+
+    // Create a blueprint, or update the one with this exact name. Only the fields passed
+    // are changed on update. With dryRun nothing is written; the returned `changes` is the
+    // before/after for each field that would change. Never deploys: a change to a deployed
+    // blueprint leaves it OUT_OF_DATE until jamf_deploy_blueprint is run.
+    public async upsertBlueprint(params: {
+        name: string; description?: string; deviceGroups?: string[]; steps?: any[]; dryRun?: boolean;
+    }) {
+        const existing = await this.resolveBlueprint(params.name);
+        const desired: Record<string, any> = {};
+        if (params.description !== undefined) desired.description = params.description;
+        if (params.deviceGroups) desired.scope = { deviceGroups: await this.resolveDeviceGroupIds(params.deviceGroups) };
+        if (params.steps) desired.steps = this.withPayloadDisplayNames(params.steps, params.name);
+
+        if (!existing) {
+            if (!desired.scope?.deviceGroups?.length) throw new Error('A new blueprint needs at least one device group');
+            if (!desired.steps?.length) throw new Error('A new blueprint needs at least one step');
+            const body = { name: params.name, ...desired };
+            if (params.dryRun) return { action: 'create', dryRun: true, changes: body };
+            const path = '/blueprints/v1/blueprints';
+            const apiStart = Date.now();
+            try {
+                const response = await this.envPlatformClient.post(path, body);
+                logApiCall(this.logger, 'POST', path, response.status, Date.now() - apiStart);
+                this.logger.info('Blueprint created', { name: params.name, id: response.data?.id });
+                return { action: 'create', dryRun: false, id: response.data?.id, changes: body };
+            } catch (error) {
+                logApiCall(this.logger, 'POST', path, undefined, undefined, error as Error);
+                throw error;
+            }
+        }
+
+        // The server fills in these keys when the caller leaves them out, which would
+        // otherwise make an unchanged blueprint look changed. Any other key on one side
+        // only (e.g. a payload key being removed) is a change.
+        const serverDefaults = ['payloadUUID', 'payloadIdentifier', 'payloadVersion', 'payloadOrganization', 'payloadDisplayName', 'activationPredicate'];
+        const matches = (want: any, have: any): boolean => {
+            if (Array.isArray(want)) return Array.isArray(have) && want.length === have.length && want.every((w, i) => matches(w, have[i]));
+            if (want && typeof want === 'object') {
+                if (!have || typeof have !== 'object' || Array.isArray(have)) return false;
+                const extra = Object.keys(have).filter(k => !(k in want) && !serverDefaults.includes(k));
+                return extra.length === 0 && Object.keys(want).every(k => matches(want[k], have[k]));
+            }
+            return want === have;
+        };
+        const current: Record<string, any> = { description: existing.description, scope: existing.scope, steps: existing.steps };
+        const changes: Record<string, { before: any; after: any }> = {};
+        for (const [key, after] of Object.entries(desired)) {
+            const same = key === 'scope'
+                ? JSON.stringify([...(current.scope?.deviceGroups ?? [])].sort()) === JSON.stringify([...after.deviceGroups].sort())
+                : matches(after, current[key]);
+            if (!same) changes[key] = { before: current[key], after };
+        }
+        const base = { action: 'update', id: existing.id, deploymentState: existing.deploymentState?.state, changes };
+        if (params.dryRun || Object.keys(changes).length === 0) return { ...base, dryRun: !!params.dryRun };
+
+        const path = `/blueprints/v1/blueprints/${existing.id}`;
+        const body = Object.fromEntries(Object.keys(changes).map(k => [k, desired[k]]));
+        const apiStart = Date.now();
+        try {
+            const response = await this.envPlatformClient.patch(path, body, { headers: { 'Content-Type': 'application/merge-patch+json' } });
+            logApiCall(this.logger, 'PATCH', path, response.status, Date.now() - apiStart);
+        } catch (error) {
+            logApiCall(this.logger, 'PATCH', path, undefined, undefined, error as Error);
+            throw error;
+        }
+        const after = await this.getBlueprintDetail(existing.id);
+        this.logger.info('Blueprint updated', { id: existing.id, fields: Object.keys(changes) });
+        return { ...base, dryRun: false, deploymentState: after?.deploymentState?.state };
+    }
+
+    // POST /blueprints/{id}/deploy or /undeploy. Returns the blueprint's state afterwards.
+    public async setBlueprintDeployed(idOrName: string, deploy: boolean) {
+        const bp = await this.resolveBlueprint(idOrName);
+        if (!bp) throw new Error(`Blueprint "${idOrName}" not found`);
+        const path = `/blueprints/v1/blueprints/${bp.id}/${deploy ? 'deploy' : 'undeploy'}`;
+        const apiStart = Date.now();
+        try {
+            const response = await this.envPlatformClient.post(path);
+            logApiCall(this.logger, 'POST', path, response.status, Date.now() - apiStart);
+        } catch (error) {
+            logApiCall(this.logger, 'POST', path, undefined, undefined, error as Error);
+            throw error;
+        }
+        this.logger.info(`Blueprint ${deploy ? 'deployed' : 'undeployed'}`, { id: bp.id, name: bp.name });
+        const after = await this.getBlueprintDetail(bp.id);
+        return { id: bp.id, name: bp.name, before: bp.deploymentState?.state, deploymentState: after?.deploymentState, report: after?.report };
+    }
+
+    // DELETE /blueprints/{id}. Refuses a deployed blueprint: undeploy first, so removing
+    // its settings from devices is its own deliberate step.
+    public async deleteBlueprint(idOrName: string) {
+        const bp = await this.resolveBlueprint(idOrName);
+        if (!bp) throw new Error(`Blueprint "${idOrName}" not found`);
+        const state = bp.deploymentState?.state;
+        if (state && state !== 'NOT_DEPLOYED') {
+            throw new Error(`Blueprint "${bp.name}" is ${state}; run jamf_undeploy_blueprint first`);
+        }
+        const path = `/blueprints/v1/blueprints/${bp.id}`;
+        const apiStart = Date.now();
+        try {
+            const response = await this.envPlatformClient.delete(path);
+            logApiCall(this.logger, 'DELETE', path, response.status, Date.now() - apiStart);
+        } catch (error) {
+            logApiCall(this.logger, 'DELETE', path, undefined, undefined, error as Error);
+            throw error;
+        }
+        this.logger.info('Blueprint deleted', { id: bp.id, name: bp.name });
+        return { id: bp.id, name: bp.name };
+    }
+
     // Wraps GET /api/v1/auth — the same "who am I" check the JAMF Pro UI's own
     // account page uses. Exists because a bare 401/403 from any other endpoint
     // doesn't say *which* privilege is missing; diffing this call's `privileges`

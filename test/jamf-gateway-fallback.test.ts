@@ -223,3 +223,43 @@ describe("Platform API host and scope headers", () => {
         await assert.rejects(() => c.getBlueprints(), /JAMF_PLATFORM_ENV_CLIENT_ID/);
     });
 });
+
+describe("upsertBlueprint diff", () => {
+    const live = {
+        id: "bp-1", description: "d", scope: { deviceGroups: ["g2", "g1"] }, deploymentState: { state: "DEPLOYED" },
+        steps: [{ name: "Gatekeeper", activationPredicate: null, components: [{ identifier: "com.jamf.ddm-configuration-profile",
+            configuration: { payloadDisplayName: "x", payloadContent: [{ payloadType: "com.apple.systempolicy.control",
+                payloadUUID: "U", payloadIdentifier: "U", payloadVersion: 1, payloadOrganization: "JAMF Software",
+                payloadDisplayName: "System Policy Control", EnableAssessment: true, AllowIdentifiedDevelopers: true }] } }] }],
+    };
+    const steps = (keys: Record<string, unknown>) => [{ name: "Gatekeeper", components: [{ identifier: "com.jamf.ddm-configuration-profile",
+        configuration: { payloadContent: [{ payloadType: "com.apple.systempolicy.control", ...keys }] } }] }];
+    function client() {
+        const { c } = makeClient([]);
+        c.resolveBlueprint = async () => live;
+        c.resolveDeviceGroupIds = async (g: string[]) => g;
+        return c;
+    }
+
+    test("an unchanged blueprint shows no changes despite server-filled keys", async () => {
+        const r = await client().upsertBlueprint({ name: "x", description: "d", deviceGroups: ["g1", "g2"],
+            steps: steps({ EnableAssessment: true, AllowIdentifiedDevelopers: true }), dryRun: true });
+        assert.deepEqual(Object.keys(r.changes), []);
+    });
+
+    test("removing a payload key is a change", async () => {
+        const r = await client().upsertBlueprint({ name: "x", steps: steps({ EnableAssessment: true }), dryRun: true });
+        assert.deepEqual(Object.keys(r.changes), ["steps"]);
+    });
+
+    test("dryRun never writes", async () => {
+        const c = client();
+        c.envPlatformClient = { patch: async () => { throw new Error("wrote"); } };
+        const r = await c.upsertBlueprint({ name: "x", description: "new", dryRun: true });
+        assert.deepEqual(Object.keys(r.changes), ["description"]);
+    });
+
+    test("delete refuses a deployed blueprint", async () => {
+        await assert.rejects(() => client().deleteBlueprint("x"), /jamf_undeploy_blueprint/);
+    });
+});
